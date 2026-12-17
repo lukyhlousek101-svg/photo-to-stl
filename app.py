@@ -301,4 +301,4 @@ if uploaded is not None:
         st.image(image, use_container_width=True)
 
         if mode.startswith("⚡"):
-            st.markdown('<div class="panel-title"
+           st.markdown('<div class="panel-title">🧊 3D Náhled a stažení</div>', unsafe_allow_html=True)
