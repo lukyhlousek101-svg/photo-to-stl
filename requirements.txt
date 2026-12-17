@@ -4,5 +4,3 @@ numpy
 trimesh
 plotly
 gradio_client
-rembg
-onnxruntime
