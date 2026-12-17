@@ -2,92 +2,118 @@ import io
 import os
 import tempfile
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageFilter
 import streamlit as st
 import trimesh
 import plotly.graph_objects as go
 
+# Bezpečný import rembg (aby aplikace NIKDY nespadla na "Oh no.")
+try:
+    from rembg import remove as rembg_remove
+    HAS_REMBG = True
+except Exception:
+    HAS_REMBG = False
+
 # ---------------------------------------------------------
-# 1. NASTAVENÍ STRÁNKY A MODERNÍ VZHLED (CSS)
+# 1. NASTAVENÍ STRÁNKY A MESHY AI DESIGN
 # ---------------------------------------------------------
 st.set_page_config(
-    page_title="Photo to STL | Pro 3D Generátor",
+    page_title="Photo to STL | 3D Studio",
     page_icon="🧊",
-    layout="wide",
+    layout="centered",
     initial_sidebar_state="collapsed",
 )
 
 st.markdown(
     """
     <style>
+    /* Pozadí ve stylu Meshy AI (hluboká smaragdově černá) */
     .stApp {
-        background: radial-gradient(circle at 15% 15%, #19223c 0%, #0c101b 50%, #06080e 100%);
+        background: radial-gradient(circle at 50% 0%, #0d2b22 0%, #061310 42%, #030706 100%);
         color: #f1f5f9;
         font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
     }
-    .block-container {
-        max-width: 1180px;
-        padding-top: 2rem;
-        padding-bottom: 3rem;
-    }
-    .hero-box {
-        background: linear-gradient(135deg, rgba(56, 189, 248, 0.14), rgba(139, 92, 246, 0.14));
-        border: 1px solid rgba(148, 163, 184, 0.22);
-        border-radius: 20px;
-        padding: 24px 28px;
-        margin-bottom: 24px;
+
+    /* Skrytí horní lišty Streamlitu pro čistý vzhled */
+    header[data-testid="stHeader"] {background: transparent;}
+    .block-container {max-width: 820px; padding-top: 2.5rem; padding-bottom: 3rem;}
+
+    /* Hlavní nadpis */
+    .meshy-title {
         text-align: center;
-        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.38);
-    }
-    .hero-title {
         font-size: 2.6rem;
-        font-weight: 800;
-        background: linear-gradient(90deg, #38bdf8, #a78bfa, #f472b6);
-        -webkit-background-clip: text;
-        -webkit-text-fill-color: transparent;
-        margin: 0;
+        font-weight: 700;
+        color: #ffffff;
+        margin-bottom: 1.2rem;
         letter-spacing: -0.5px;
     }
-    .hero-subtitle {
-        color: #cbd5e1;
-        font-size: 1.04rem;
-        margin-top: 6px;
-        margin-bottom: 0;
+
+    /* Přepínač režimu (pill) */
+    div[role="radiogroup"] {
+        display: flex;
+        justify-content: center;
+        gap: 8px;
+        background: rgba(15, 25, 22, 0.85);
+        border: 1px solid rgba(255, 255, 255, 0.1);
+        border-radius: 999px;
+        padding: 5px;
+        width: fit-content;
+        margin: 0 auto 1.4rem auto;
     }
-    .panel-box {
-        background: rgba(15, 23, 42, 0.65);
-        border: 1px solid rgba(148, 163, 184, 0.18);
-        border-radius: 16px;
-        padding: 18px 20px;
-        margin-bottom: 16px;
-        backdrop-filter: blur(8px);
+    div[role="radiogroup"] label {
+        padding: 6px 16px !important;
+        border-radius: 999px !important;
+        margin: 0 !important;
     }
-    .panel-title {
-        font-size: 1.08rem;
-        font-weight: 700;
-        color: #e2e8f0;
-        margin-bottom: 10px;
+
+    /* Hlavní upload box se zelenou září */
+    [data-testid="stFileUploader"] {
+        background: #020504;
+        border: 1.5px solid #2dd4bf;
+        border-radius: 20px;
+        padding: 36px 20px;
+        box-shadow: 0 0 28px rgba(45, 212, 191, 0.18), inset 0 0 24px rgba(16, 185, 129, 0.08);
+        transition: box-shadow 0.2s ease;
     }
-    div.stButton > button, div.stDownloadButton > button {
-        background: linear-gradient(90deg, #0ea5e9, #8b5cf6) !important;
-        color: #ffffff !important;
+    [data-testid="stFileUploader"]:hover {
+        box-shadow: 0 0 36px rgba(163, 230, 53, 0.25);
+    }
+
+    /* Limetkově zelené tlačítko Generovat -> */
+    div.stButton > button {
+        background: #c6f34b !important;
+        color: #050a08 !important;
         border: none !important;
-        border-radius: 12px !important;
-        padding: 0.72rem 1.4rem !important;
+        border-radius: 999px !important;
+        padding: 0.65rem 1.8rem !important;
+        font-weight: 800 !important;
+        font-size: 1rem !important;
+        width: 100%;
+        box-shadow: 0 0 20px rgba(198, 243, 75, 0.35) !important;
+        transition: transform 0.15s ease, filter 0.15s ease !important;
+    }
+    div.stButton > button:hover {
+        transform: translateY(-1px);
+        filter: brightness(1.06);
+    }
+
+    /* Tlačítka pro stažení */
+    div.stDownloadButton > button {
+        background: rgba(198, 243, 75, 0.12) !important;
+        color: #c6f34b !important;
+        border: 1px solid #c6f34b !important;
+        border-radius: 999px !important;
         font-weight: 700 !important;
         width: 100%;
-        box-shadow: 0 4px 18px rgba(139, 92, 246, 0.35) !important;
-        transition: transform 0.15s ease, opacity 0.15s ease !important;
     }
-    div.stButton > button:hover, div.stDownloadButton > button:hover {
-        transform: translateY(-2px);
-        opacity: 0.95;
-    }
-    [data-testid="stFileUploader"] {
-        background: rgba(30, 41, 59, 0.5);
-        border: 1px dashed rgba(56, 189, 248, 0.45);
-        border-radius: 14px;
-        padding: 10px;
+
+    /* Čistý panel s výsledkem */
+    .result-card {
+        background: rgba(8, 20, 17, 0.78);
+        border: 1px solid rgba(45, 212, 191, 0.22);
+        border-radius: 18px;
+        padding: 16px;
+        margin-top: 18px;
     }
     </style>
     """,
@@ -96,148 +122,83 @@ st.markdown(
 
 
 # ---------------------------------------------------------
-# 2. AI ODSTRANĚNÍ POZADÍ (rembg) S CACHEOVÁNÍM
+# 2. FUNKCE PRO OŘEZ POZADÍ A 3D GENEROVÁNÍ
 # ---------------------------------------------------------
 @st.cache_data(show_spinner=False)
-def cut_out_object(image_bytes: bytes) -> Image.Image:
-    """Vyřízne z fotky pouze hlavní objekt pomocí AI (rembg)."""
-    from rembg import remove
-
-    input_img = Image.open(io.BytesIO(image_bytes)).convert("RGBA")
-    output_img = remove(input_img)
-
-    # Ořízne prázdné průhledné okraje kolem objektu (tight crop)
-    bbox = output_img.getbbox()
-    if bbox:
-        output_img = output_img.crop(bbox)
-    return output_img
+def extract_object(image_bytes: bytes, use_rembg: bool) -> Image.Image:
+    img = Image.open(io.BytesIO(image_bytes)).convert("RGBA")
+    if use_rembg and HAS_REMBG:
+        out = rembg_remove(img)
+        bbox = out.getbbox()
+        return out.crop(bbox) if bbox else out
+    return img
 
 
-# ---------------------------------------------------------
-# 3. GENEROVÁNÍ ČISTÉHO 3D MODELU JEN Z OBJEKTU (BEZ POZADÍ)
-# ---------------------------------------------------------
-def rgba_object_to_stl_mesh(
-    rgba_image: Image.Image,
-    max_res: int = 120,
+def build_relief_mesh(
+    rgba_img: Image.Image,
+    res: int = 110,
     width_mm: float = 80.0,
-    max_height_mm: float = 6.0,
-    base_thick_mm: float = 1.5,
-    invert: bool = False,
-    alpha_cutoff: int = 128,
+    height_mm: float = 6.0,
+    base_mm: float = 1.5,
+    invert: bool = True,
+    smooth: bool = True,
 ) -> trimesh.Trimesh:
-    """
-    Vytvoří 3D reliéf POUZE z neprůhledných pixelů vyříznutého objektu.
-    Okolí/pozadí neexistuje — nevzniká žádná obdélníková deska.
-    """
-    w, h = rgba_image.size
-    scale = max_res / max(w, h)
-    new_w = max(20, int(w * scale))
-    new_h = max(20, int(h * scale))
-    resized = rgba_image.resize((new_w, new_h), Image.Resampling.LANCZOS)
+    s = res / max(rgba_img.size)
+    w, h = max(20, int(rgba_img.size[0] * s)), max(20, int(rgba_img.size[1] * s))
+    img = rgba_img.resize((w, h), Image.Resampling.LANCZOS)
 
-    rgba_arr = np.asarray(resized, dtype=np.float32)
-    alpha = rgba_arr[:, :, 3]
-    mask = alpha >= alpha_cutoff
+    alpha = np.asarray(img)[:, :, 3]
+    mask = alpha >= 128 if np.any(alpha < 250) else np.ones((h, w), dtype=bool)
 
-    if not np.any(mask):
-        mask[:, :] = True  # pojistka, kdyby obrázek neměl alfu
+    gray = img.convert("L")
+    if smooth:
+        gray = gray.filter(ImageFilter.GaussianBlur(radius=0.8))
 
-    # Převod RGB na stupně šedi jen pro výškovou mapu objektu
-    gray = resized.convert("L")
     lum = np.asarray(gray, dtype=np.float32) / 255.0
-
-    # Normalizace jasu jen uvnitř objektu, aby měl pěknou plastičnost
-    obj_vals = lum[mask]
-    vmin, vmax = float(obj_vals.min()), float(obj_vals.max())
-    if vmax - vmin > 1e-4:
-        lum_norm = np.clip((lum - vmin) / (vmax - vmin), 0.0, 1.0)
-    else:
-        lum_norm = lum
-
     if invert:
-        lum_norm = 1.0 - lum_norm
+        lum = 1.0 - lum
 
-    z_top = base_thick_mm + lum_norm * max_height_mm
-
-    height_mm = width_mm * (new_h / new_w)
-    xs = np.linspace(0, width_mm, new_w)
-    ys = np.linspace(height_mm, 0, new_h)
+    z_top = base_mm + lum * height_mm
+    xs = np.linspace(0, width_mm, w)
+    ys = np.linspace(width_mm * (h / w), 0, h)
     X, Y = np.meshgrid(xs, ys)
+    n = w * h
 
-    # Indexování pouze aktivních bodů objektu
-    n_pts = new_w * new_h
-    top_verts = np.column_stack([X.ravel(), Y.ravel(), z_top.ravel()])
-    bot_verts = np.column_stack([X.ravel(), Y.ravel(), np.zeros(n_pts, dtype=np.float32)])
-    verts = np.vstack([top_verts, bot_verts])
-
-    def idx(r, c, bottom=False):
-        return (n_pts if bottom else 0) + r * new_w + c
-
-    # Rozhodneme, které buňky mřížky patří objektu
-    cell_active = np.zeros((new_h - 1, new_w - 1), dtype=bool)
-    for r in range(new_h - 1):
-        for c in range(new_w - 1):
-            if mask[r, c] and mask[r, c + 1] and mask[r + 1, c] and mask[r + 1, c + 1]:
-                cell_active[r, c] = True
+    verts = np.vstack([
+        np.column_stack([X.ravel(), Y.ravel(), z_top.ravel()]),
+        np.column_stack([X.ravel(), Y.ravel(), np.zeros(n, dtype=np.float32)]),
+    ])
+    idx = lambda r, c, b=False: (n if b else 0) + r * w + c
+    active = mask[:-1, :-1] & mask[:-1, 1:] & mask[1:, :-1] & mask[1:, 1:]
 
     faces = []
-    for r in range(new_h - 1):
-        for c in range(new_w - 1):
-            if not cell_active[r, c]:
+    for r in range(h - 1):
+        for c in range(w - 1):
+            if not active[r, c]:
                 continue
+            t00, t01, t10, t11 = idx(r, c), idx(r, c + 1), idx(r + 1, c), idx(r + 1, c + 1)
+            b00, b01, b10, b11 = idx(r, c, 1), idx(r, c + 1, 1), idx(r + 1, c, 1), idx(r + 1, c + 1, 1)
+            faces += [[t00, t10, t01], [t01, t10, t11], [b00, b01, b10], [b01, b11, b10]]
+            if r == 0 or not active[r - 1, c]: faces += [[t00, t01, b00], [t01, b01, b00]]
+            if r == h - 2 or not active[r + 1, c]: faces += [[t10, b10, t11], [t11, b10, b11]]
+            if c == 0 or not active[r, c - 1]: faces += [[t00, b00, t10], [t10, b00, b10]]
+            if c == w - 2 or not active[r, c + 1]: faces += [[t01, t11, b01], [t11, b11, b01]]
 
-            t00, t01 = idx(r, c), idx(r, c + 1)
-            t10, t11 = idx(r + 1, c), idx(r + 1, c + 1)
-            b00, b01 = idx(r, c, True), idx(r, c + 1, True)
-            b10, b11 = idx(r + 1, c, True), idx(r + 1, c + 1, True)
-
-            # Horní plocha
-            faces.append([t00, t10, t01])
-            faces.append([t01, t10, t11])
-            # Spodní rovná plocha
-            faces.append([b00, b01, b10])
-            faces.append([b01, b11, b10])
-
-            # Uzavření bočních stěn přesně po obrysu objektu
-            # Horní hrana buňky
-            if r == 0 or not cell_active[r - 1, c]:
-                faces.append([t00, t01, b00])
-                faces.append([t01, b01, b00])
-            # Dolní hrana buňky
-            if r == new_h - 2 or not cell_active[r + 1, c]:
-                faces.append([t10, b10, t11])
-                faces.append([t11, b10, b11])
-            # Levá hrana buňky
-            if c == 0 or not cell_active[r, c - 1]:
-                faces.append([t00, b00, t10])
-                faces.append([t10, b00, b10])
-            # Pravá hrana buňky
-            if c == new_w - 2 or not cell_active[r, c + 1]:
-                faces.append([t01, t11, b01])
-                faces.append([t11, b11, b01])
-
-    mesh = trimesh.Trimesh(vertices=verts, faces=np.array(faces, dtype=np.int64), process=True)
-    # Odstraní nepoužité vrcholy z okolí (pozadí)
+    mesh = trimesh.Trimesh(vertices=verts, faces=np.array(faces), process=True)
     mesh.remove_unreferenced_vertices()
     return mesh
 
 
-def plot_mesh_plotly(mesh: trimesh.Trimesh) -> go.Figure:
-    v = mesh.vertices
-    f = mesh.faces
+def render_3d(mesh: trimesh.Trimesh) -> go.Figure:
+    v, f = mesh.vertices, mesh.faces
     fig = go.Figure(
         data=[
             go.Mesh3d(
-                x=v[:, 0],
-                y=v[:, 1],
-                z=v[:, 2],
-                i=f[:, 0],
-                j=f[:, 1],
-                k=f[:, 2],
-                color="#38bdf8",
-                opacity=0.98,
-                flatshading=False,
-                lighting=dict(ambient=0.42, diffuse=0.85, roughness=0.32, specular=0.4),
+                x=v[:, 0], y=v[:, 1], z=v[:, 2],
+                i=f[:, 0], j=f[:, 1], k=f[:, 2],
+                color="#c6f34b",
+                opacity=0.96,
+                lighting=dict(ambient=0.45, diffuse=0.85, roughness=0.35, specular=0.4),
             )
         ]
     )
@@ -251,186 +212,121 @@ def plot_mesh_plotly(mesh: trimesh.Trimesh) -> go.Figure:
         ),
         paper_bgcolor="rgba(0,0,0,0)",
         margin=dict(l=0, r=0, t=0, b=0),
-        height=480,
+        height=440,
     )
     return fig
 
 
-def mesh_to_stl_bytes(mesh: trimesh.Trimesh) -> bytes:
-    buffer = io.BytesIO()
-    mesh.export(buffer, file_type="stl")
-    return buffer.getvalue()
-
-
 # ---------------------------------------------------------
-# 4. HLAVIČKA A OVLÁDÁNÍ
+# 3. HLAVNÍ OBRAZOVKA (MESHY AI STYL)
 # ---------------------------------------------------------
-st.markdown(
-    """
-    <div class="hero-box">
-        <h1 class="hero-title">🧊 Photo to STL</h1>
-        <p class="hero-subtitle">AI automaticky vyřízne pozadí z jakékoli fotky a vygeneruje čistý 3D model jen ze samotného objektu.</p>
-    </div>
-    """,
-    unsafe_allow_html=True,
+st.markdown('<div class="meshy-title">Co vytvoříte ve 3D?</div>', unsafe_allow_html=True)
+
+mode = st.radio(
+    "",
+    ["✨ Rychlé generování (Reliéf)", "🤖 AI 3D objekt (TripoSR)"],
+    horizontal=True,
+    label_visibility="collapsed",
 )
 
-top_c1, top_c2 = st.columns(2)
-with top_c1:
-    mode = st.radio(
-        "1️⃣ Způsob převodu:",
-        [
-            "⚡ Vyříznutý 3D reliéf (rychlý, vždy bez pozadí)",
-            "🤖 AI 3D objekt (TripoSR — plné 3D ze všech stran)",
-        ],
-        horizontal=True,
-    )
-with top_c2:
-    input_type = st.radio(
-        "2️⃣ Zdroj fotky:",
-        ["📁 Nahrát soubor", "📷 Kamera (mobil / webcam)"],
-        horizontal=True,
-    )
+uploaded = st.file_uploader(
+    "Nahrajte fotku nebo skicu (JPG / PNG)",
+    type=["jpg", "jpeg", "png"],
+    label_visibility="collapsed",
+)
 
-if input_type.startswith("📁"):
-    uploaded = st.file_uploader("Nahraj fotku (JPG / PNG)", type=["jpg", "jpeg", "png"])
-else:
-    uploaded = st.camera_input("Vyfoť objekt")
+# Spodní ovládací lišta jako na Meshy AI
+c_opt1, c_opt2, c_opt3, c_btn = st.columns([1.2, 1.2, 0.9, 1.2], vertical_alignment="center")
+with c_opt1:
+    detail_choice = st.selectbox(
+        "Detail",
+        ["Střední detail", "Vysoká detailnost", "Ultra detail"],
+        index=1,
+        label_visibility="collapsed",
+    )
+with c_opt2:
+    width_mm = st.selectbox(
+        "Velikost",
+        [50, 80, 100, 130, 160],
+        index=1,
+        format_func=lambda x: f"Šířka {x} mm",
+        label_visibility="collapsed",
+    )
+with c_opt3:
+    with st.popover("⚙️"):
+        height_mm = st.slider("Výška reliéfu (mm)", 1.0, 15.0, 6.0, 0.5)
+        base_mm = st.slider("Podstava (mm)", 0.5, 5.0, 1.5, 0.5)
+        invert = st.checkbox("Invertovat výšku (pro černý objekt)", value=True)
+        smooth = st.checkbox("Vyhladit povrch", value=True)
+        use_rembg = st.checkbox("AI ořez pozadí", value=HAS_REMBG, disabled=not HAS_REMBG)
+with c_btn:
+    generate = st.button("Generovat →")
 
-st.markdown("---")
+res_map = {"Střední detail": 80, "Vysoká detailnost": 120, "Ultra detail": 160}
 
 # ---------------------------------------------------------
-# 5. HLAVNÍ OBSAH
+# 4. ZPRACOVÁNÍ A 3D VÝSLEDEK
 # ---------------------------------------------------------
 if uploaded is not None:
-    raw_bytes = uploaded.getvalue()
-    orig_image = Image.open(io.BytesIO(raw_bytes))
+    raw = uploaded.getvalue()
+    preview_col1, preview_col2 = st.columns([1, 1.4], gap="medium")
 
-    left_col, right_col = st.columns([1, 1.25], gap="large")
+    with preview_col1:
+        st.image(raw, caption="Nahraný obrázek", use_container_width=True)
 
-    # Automatický AI výřez pozadí hned po nahrání
-    with st.spinner("✂️ AI odstraňuje pozadí a hledá jen samotný objekt..."):
-        try:
-            cutout_img = cut_out_object(raw_bytes)
-            cutout_ok = True
-        except Exception as e:
-            cutout_ok = False
-            cutout_err = str(e)
-            cutout_img = orig_image.convert("RGBA")
-
-    generate_btn = False
-    width_mm = 80
-    max_height = 6.0
-    base_thick = 1.5
-    detail = 120
-    invert = False
-
-    with left_col:
-        img_tab1, img_tab2 = st.tabs(["✂️ Vyříznutý objekt (jde do 3D)", "🖼️ Původní fotka"])
-        with img_tab1:
-            if cutout_ok:
-                st.image(cutout_img, use_container_width=True)
-            else:
-                st.warning(f"AI výřez se nepodařil ({cutout_err}). Zkontroluj, že máš v requirements.txt `rembg` a `onnxruntime`.")
-                st.image(orig_image, use_container_width=True)
-        with img_tab2:
-            st.image(orig_image, use_container_width=True)
-
-        if mode.startswith("⚡"):
-            st.markdown('<div class="panel-title" style="margin-top:14px;">⚙️ Nastavení 3D modelu</div>', unsafe_allow_html=True)
-            c1, c2 = st.columns(2)
-            with c1:
-                width_mm = st.slider("Šířka objektu (mm)", 30, 180, 80, step=5)
-                max_height = st.slider("Výška detailů (mm)", 1.0, 15.0, 6.0, step=0.5)
-            with c2:
-                base_thick = st.slider("Spodní podstava (mm)", 0.5, 6.0, 1.5, step=0.5)
-                detail = st.slider("Rozlišení / detail", 60, 180, 120, step=10)
-
-            invert = st.checkbox(
-                "🔄 Invertovat výšku (pro černý objekt — tmavá místa vystoupí nahoru)",
-                value=True,
-            )
-            generate_btn = st.button("🚀 Vygenerovat čistý 3D model (.STL)")
-        else:
-            st.info(
-                "AI režim **TripoSR** pošle už vyříznutý objekt na bezplatný server a pokusí se vymodelovat "
-                "plnohodnotný 3D tvar ze všech stran (trvá 30–60 s)."
-            )
-            generate_btn = st.button("🤖 Vygenerovat AI 3D objekt (.STL)")
-
-    with right_col:
-        st.markdown('<div class="panel-title">🧊 3D Náhled a stažení</div>', unsafe_allow_html=True)
-
-        if generate_btn:
-            if mode.startswith("⚡"):
-                with st.spinner("Tvořím 3D model přesně po obrysu objektu..."):
-                    mesh = rgba_object_to_stl_mesh(
-                        rgba_image=cutout_img,
-                        max_res=detail,
+    with preview_col2:
+        if generate:
+            if mode.startswith("✨"):
+                with st.spinner("Vyřezávám objekt a tvořím 3D model..."):
+                    obj_img = extract_object(raw, use_rembg)
+                    mesh = build_relief_mesh(
+                        obj_img,
+                        res=res_map[detail_choice],
                         width_mm=float(width_mm),
-                        max_height_mm=float(max_height),
-                        base_thick_mm=float(base_thick),
+                        height_mm=float(height_mm),
+                        base_mm=float(base_mm),
                         invert=invert,
+                        smooth=smooth,
                     )
-                    stl_bytes = mesh_to_stl_bytes(mesh)
+                    stl_buf = io.BytesIO()
+                    mesh.export(stl_buf, file_type="stl")
+                    obj_buf = io.BytesIO()
+                    mesh.export(obj_buf, file_type="obj")
 
-                st.success(f"Hotovo! Čistý model bez pozadí má {len(mesh.faces):,} trojúhelníků.")
-                st.plotly_chart(plot_mesh_plotly(mesh), use_container_width=True)
-                st.download_button(
-                    label="⬇️ Stáhnout STL soubor",
-                    data=stl_bytes,
-                    file_name="object_only_3d.stl",
-                    mime="application/octet-stream",
-                )
+                st.plotly_chart(render_3d(mesh), use_container_width=True)
+                st.caption(f"Hotovo • {len(mesh.faces):,} trojúhelníků • šířka {width_mm} mm")
+
+                d1, d2 = st.columns(2)
+                with d1:
+                    st.download_button("⬇️ Stáhnout STL", stl_buf.getvalue(), "model.stl", "application/octet-stream")
+                with d2:
+                    st.download_button("⬇️ Stáhnout OBJ", obj_buf.getvalue(), "model.obj", "text/plain")
             else:
                 try:
                     from gradio_client import Client, handle_file
 
-                    with st.spinner("AI modeluje plnohodnotný 3D objekt ze všech stran..."):
+                    with st.spinner("AI generuje 3D objekt ze všech stran (30–60 s)..."):
                         with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
-                            cutout_img.save(tmp.name)
+                            tmp.write(raw)
                             tmp_path = tmp.name
 
                         client = Client("stabilityai/TripoSR")
-                        result = client.predict(
-                            handle_file(tmp_path),
-                            False,  # pozadí už jsme odstranili přes rembg
-                            0.85,
-                            api_name="/generate",
-                        )
+                        result = client.predict(handle_file(tmp_path), True, 0.85, api_name="/generate")
                         os.remove(tmp_path)
 
                     model_path = result[1] if isinstance(result, (list, tuple)) and len(result) > 1 else result
                     mesh = trimesh.load(model_path, force="mesh")
-                    stl_bytes = mesh_to_stl_bytes(mesh)
+                    stl_buf = io.BytesIO()
+                    mesh.export(stl_buf, file_type="stl")
 
-                    st.success("AI 3D objekt je hotový!")
-                    st.plotly_chart(plot_mesh_plotly(mesh), use_container_width=True)
-                    st.download_button(
-                        label="⬇️ Stáhnout AI model (.STL)",
-                        data=stl_bytes,
-                        file_name="ai_3d_object.stl",
-                        mime="application/octet-stream",
-                    )
+                    st.plotly_chart(render_3d(mesh), use_container_width=True)
+                    st.download_button("⬇️ Stáhnout AI STL", stl_buf.getvalue(), "ai_model.stl", "application/octet-stream")
                 except Exception as e:
-                    st.error(f"Veřejný AI server teď neodpověděl nebo je přetížený: {e}")
+                    st.error(f"Veřejný AI server je teď přetížený: {e}")
         else:
             st.markdown(
-                """
-                <div class="panel-box" style="text-align:center; color:#94a3b8; padding: 80px 24px;">
-                    <div style="font-size:2.4rem; margin-bottom:10px;">🧊</div>
-                    Zkontroluj vlevo záložku <b>Vyříznutý objekt</b> a klikni na <b>Vygenerovat</b>.<br>
-                    Tady se ti zobrazí čistý 3D model bez jakéhokoli pozadí.
-                </div>
-                """,
+                '<div class="result-card" style="text-align:center;color:#94a3b8;padding:60px 20px;">'
+                'Klikni na zelené tlačítko <b>Generovat →</b> a tady se objeví tvůj 3D model.'
+                '</div>',
                 unsafe_allow_html=True,
             )
-else:
-    st.markdown(
-        """
-        <div class="panel-box" style="text-align:center; color:#94a3b8; padding: 48px 24px;">
-            👆 Nahraj jakoukoli fotku (i se složitým pozadím) a AI sama vyřízne jen samotný objekt.
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
