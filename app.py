@@ -8,7 +8,7 @@ import trimesh
 import plotly.graph_objects as go
 
 # ---------------------------------------------------------
-# 1. NASTAVENÍ STRÁNKY A ČISTÝ, PŘEHLEDNÝ DESIGN
+# 1. NASTAVENÍ STRÁNKY A MODERNÍ VZHLED (CSS)
 # ---------------------------------------------------------
 st.set_page_config(
     page_title="Photo to STL | 3D Generátor",
@@ -20,29 +20,24 @@ st.set_page_config(
 st.markdown(
     """
     <style>
-    /* Jemné tmavé gradientové pozadí */
     .stApp {
         background: radial-gradient(circle at 12% 15%, #19223c 0%, #0d111d 48%, #07090f 100%);
         color: #f1f5f9;
         font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
     }
-
-    /* Zúžení obsahu, aby to vypadalo elegantně i na velkém monitoru */
     .block-container {
         max-width: 1120px;
         padding-top: 2rem;
         padding-bottom: 3rem;
     }
-
-    /* Hlavička */
     .hero-box {
-        background: linear-gradient(135deg, rgba(56, 189, 248, 0.12), rgba(139, 92, 246, 0.12));
-        border: 1px solid rgba(148, 163, 184, 0.2);
+        background: linear-gradient(135deg, rgba(56, 189, 248, 0.14), rgba(139, 92, 246, 0.14));
+        border: 1px solid rgba(148, 163, 184, 0.22);
         border-radius: 20px;
         padding: 24px 28px;
         margin-bottom: 24px;
         text-align: center;
-        box-shadow: 0 10px 30px rgba(0, 0, 0, 0.3);
+        box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
     }
     .hero-title {
         font-size: 2.5rem;
@@ -59,8 +54,6 @@ st.markdown(
         margin-top: 6px;
         margin-bottom: 0;
     }
-
-    /* Přehledné panely / karty */
     .panel-box {
         background: rgba(15, 23, 42, 0.65);
         border: 1px solid rgba(148, 163, 184, 0.18);
@@ -70,30 +63,21 @@ st.markdown(
         backdrop-filter: blur(8px);
     }
     .panel-title {
-        font-size: 1.05rem;
+        font-size: 1.08rem;
         font-weight: 700;
         color: #e2e8f0;
-        margin-bottom: 8px;
+        margin-bottom: 10px;
     }
-
-    /* Tlačítka */
     div.stButton > button, div.stDownloadButton > button {
         background: linear-gradient(90deg, #0ea5e9, #8b5cf6) !important;
         color: #ffffff !important;
         border: none !important;
         border-radius: 12px !important;
-        padding: 0.7rem 1.4rem !important;
+        padding: 0.72rem 1.4rem !important;
         font-weight: 700 !important;
         width: 100%;
-        box-shadow: 0 4px 18px rgba(139, 92, 246, 0.32) !important;
-        transition: transform 0.15s ease, opacity 0.15s ease !important;
+        box-shadow: 0 4px 18px rgba(139, 92, 246, 0.35) !important;
     }
-    div.stButton > button:hover, div.stDownloadButton > button:hover {
-        transform: translateY(-2px);
-        opacity: 0.95;
-    }
-
-    /* File uploader */
     [data-testid="stFileUploader"] {
         background: rgba(30, 41, 59, 0.5);
         border: 1px dashed rgba(56, 189, 248, 0.45);
@@ -107,18 +91,12 @@ st.markdown(
 
 
 # ---------------------------------------------------------
-# 2. ODSTRANĚNÍ POZADÍ A GENEROVÁNÍ 3D MODELU (.STL)
+# 2. POMOCNÉ FUNKCE (OŘEZ POZADÍ + 3D MODEL)
 # ---------------------------------------------------------
 def remove_simple_background(image: Image.Image, threshold: int = 38) -> np.ndarray:
-    """
-    Odstraní pozadí na základě průměrné barvy v rozích obrázku.
-    Vrací 2D masku (True = objekt, False = pozadí).
-    """
     rgb = np.asarray(image.convert("RGB"), dtype=np.float32)
     h, w, _ = rgb.shape
     pad = max(2, min(h, w) // 25)
-
-    # Vezmeme vzorky ze 4 rohů obrázku
     corners = np.concatenate(
         [
             rgb[:pad, :pad].reshape(-1, 3),
@@ -129,24 +107,20 @@ def remove_simple_background(image: Image.Image, threshold: int = 38) -> np.ndar
         axis=0,
     )
     bg_color = np.median(corners, axis=0)
-
-    # Vzdálenost barvy každého pixelu od barvy pozadí
     dist = np.linalg.norm(rgb - bg_color, axis=2)
-    mask = dist > threshold
-    return mask
+    return dist > threshold
 
 
 def image_to_relief_mesh(
     image: Image.Image,
-    max_res: int = 120,
+    max_res: int = 110,
     width_mm: float = 80.0,
-    max_height_mm: float = 6.0,
+    max_height_mm: float = 5.5,
     base_thick_mm: float = 1.5,
     invert: bool = False,
     remove_bg: bool = True,
     bg_threshold: int = 38,
 ) -> trimesh.Trimesh:
-    """Převede fotku na uzavřený 3D reliéf / litofánii (s možností odříznout pozadí)."""
     w, h = image.size
     scale = max_res / max(w, h)
     new_w = max(16, int(w * scale))
@@ -160,7 +134,6 @@ def image_to_relief_mesh(
 
     if remove_bg:
         mask = remove_simple_background(resized, threshold=bg_threshold)
-        # Pozadí snížíme úplně na nulu, aby vystoupil jen samotný objekt
         arr = np.where(mask, arr, 0.0)
         z_top = np.where(mask, base_thick_mm + arr * max_height_mm, 0.2)
     else:
@@ -193,7 +166,6 @@ def image_to_relief_mesh(
             faces.append([b00, b01, b10])
             faces.append([b01, b11, b10])
 
-    # Boční stěny (watertight model)
     for c in range(new_w - 1):
         faces.append([idx(0, c), idx(0, c + 1), idx(0, c, True)])
         faces.append([idx(0, c + 1), idx(0, c + 1, True), idx(0, c, True)])
@@ -256,22 +228,22 @@ st.markdown(
     """
     <div class="hero-box">
         <h1 class="hero-title">🧊 Photo to STL</h1>
-        <p class="hero-subtitle">Vyfoť objekt nebo nahraj obrázek a získej čistý 3D model bez pozadí, připravený pro 3D tisk.</p>
+        <p class="hero-subtitle">Nahraj fotku nebo ji vyfoť a získej 3D model bez pozadí, připravený pro 3D tisk.</p>
     </div>
     """,
     unsafe_allow_html=True,
 )
 
 # ---------------------------------------------------------
-# 4. HORNÍ LIŠTA: REŽIM & VSTUP
+# 4. VÝBĚR REŽIMU A ZDROJE
 # ---------------------------------------------------------
 top_c1, top_c2 = st.columns(2)
 with top_c1:
     mode = st.radio(
         "1️⃣ Způsob převodu:",
         [
-            "⚡ Lokální 3D reliéf (rychlý, bez AI serveru)",
-            "🤖 AI 3D objekt (TripoSR — jen samotný objekt)",
+            "⚡ Lokální 3D reliéf (rychlý, 100% spolehlivý)",
+            "🤖 AI 3D objekt (TripoSR přes internet)",
         ],
         horizontal=True,
     )
@@ -285,23 +257,56 @@ with top_c2:
 if input_type.startswith("📁"):
     uploaded = st.file_uploader("Nahraj fotku (JPG / PNG)", type=["jpg", "jpeg", "png"])
 else:
-    uploaded = st.camera_input("Vyfoť objekt na jednobarevném pozadí")
+    uploaded = st.camera_input("Vyfoť objekt")
 
 st.markdown("---")
 
 # ---------------------------------------------------------
-# 5. DVOU-SLOUPCOVÉ ROZVRŽENÍ: VLEVO NASTAVENÍ, VPRAVO 3D MODEL
+# 5. HLAVNÍ OBSAH: VLEVO NASTAVENÍ, VPRAVO 3D NÁHLED
 # ---------------------------------------------------------
 if uploaded is not None:
     image = Image.open(uploaded)
     left_col, right_col = st.columns([1, 1.2], gap="large")
+
+    # Výchozí hodnoty, aby proměnné vždy existovaly
+    generate_btn = False
+    remove_bg = True
+    bg_threshold = 38
+    width_mm = 80
+    max_height = 5.5
+    base_thick = 1.5
+    detail = 110
+    invert = False
 
     with left_col:
         st.markdown('<div class="panel-title">🖼️ Vybraná fotka</div>', unsafe_allow_html=True)
         st.image(image, use_container_width=True)
 
         if mode.startswith("⚡"):
-         st.markdown('<div class="panel-title">🧊 3D Náhled a stažení</div>', unsafe_allow_html=True)
+            st.markdown('<div class="panel-title" style="margin-top:14px;">⚙️ Nastavení modelu</div>', unsafe_allow_html=True)
+            remove_bg = st.checkbox("✂️ Odstranit pozadí (nechat jen objekt)", value=True)
+            if remove_bg:
+                bg_threshold = st.slider("Citlivost ořezu pozadí", 10, 120, 38, step=2)
+
+            c1, c2 = st.columns(2)
+            with c1:
+                width_mm = st.slider("Šířka (mm)", 30, 180, 80, step=5)
+                max_height = st.slider("Výška reliéfu (mm)", 1.0, 15.0, 5.5, step=0.5)
+            with c2:
+                base_thick = st.slider("Podstava (mm)", 0.5, 5.0, 1.5, step=0.5)
+                detail = st.slider("Rozlišení / detail", 60, 180, 110, step=10)
+
+            invert = st.checkbox("🔄 Invertovat výšku (pro litofánii)", value=False)
+            generate_btn = st.button("🚀 Vygenerovat 3D model (.STL)")
+        else:
+            st.info(
+                "AI režim **TripoSR** pošle fotku na bezplatný veřejný server. "
+                "Když bude server přetížený, zkus to později nebo přepni na lokální 3D reliéf."
+            )
+            generate_btn = st.button("🤖 Vygenerovat AI 3D objekt (.STL)")
+
+    with right_col:
+        st.markdown('<div class="panel-title">🧊 3D Náhled a stažení</div>', unsafe_allow_html=True)
 
         if generate_btn:
             if mode.startswith("⚡"):
@@ -338,8 +343,8 @@ if uploaded is not None:
                         client = Client("stabilityai/TripoSR")
                         result = client.predict(
                             handle_file(tmp_path),
-                            True,   # remove background
-                            0.85,   # foreground ratio
+                            True,
+                            0.85,
                             api_name="/generate",
                         )
                         os.remove(tmp_path)
@@ -373,7 +378,7 @@ else:
     st.markdown(
         """
         <div class="panel-box" style="text-align:center; color:#94a3b8; padding: 48px 24px;">
-            👆 Nahraj fotku nebo použij kameru (nejlépe s jednobarevným pozadím) a stránka se rozdělí na přehledné nastavení a 3D náhled.
+            👆 Nahraj fotku nebo použij kameru a stránka se rozdělí na přehledné nastavení a 3D náhled.
         </div>
         """,
         unsafe_allow_html=True,
