@@ -301,4 +301,80 @@ if uploaded is not None:
         st.image(image, use_container_width=True)
 
         if mode.startswith("⚡"):
-           st.markdown('<div class="panel-title">🧊 3D Náhled a stažení</div>', unsafe_allow_html=True)
+         st.markdown('<div class="panel-title">🧊 3D Náhled a stažení</div>', unsafe_allow_html=True)
+
+        if generate_btn:
+            if mode.startswith("⚡"):
+                with st.spinner("Vyřezávám pozadí a generuji 3D model..."):
+                    mesh = image_to_relief_mesh(
+                        image=image,
+                        max_res=detail,
+                        width_mm=float(width_mm),
+                        max_height_mm=float(max_height),
+                        base_thick_mm=float(base_thick),
+                        invert=invert,
+                        remove_bg=remove_bg,
+                        bg_threshold=bg_threshold,
+                    )
+                    stl_bytes = mesh_to_stl_bytes(mesh)
+
+                st.success(f"Hotovo! Model má {len(mesh.faces):,} trojúhelníků.")
+                st.plotly_chart(plot_mesh_plotly(mesh), use_container_width=True)
+                st.download_button(
+                    label="⬇️ Stáhnout STL soubor",
+                    data=stl_bytes,
+                    file_name="photo_to_stl_model.stl",
+                    mime="application/octet-stream",
+                )
+            else:
+                try:
+                    from gradio_client import Client, handle_file
+
+                    with st.spinner("AI odstraňuje pozadí a modeluje 3D objekt..."):
+                        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
+                            image.save(tmp.name)
+                            tmp_path = tmp.name
+
+                        client = Client("stabilityai/TripoSR")
+                        result = client.predict(
+                            handle_file(tmp_path),
+                            True,   # remove background
+                            0.85,   # foreground ratio
+                            api_name="/generate",
+                        )
+                        os.remove(tmp_path)
+
+                    model_path = result[1] if isinstance(result, (list, tuple)) and len(result) > 1 else result
+                    mesh = trimesh.load(model_path, force="mesh")
+                    stl_bytes = mesh_to_stl_bytes(mesh)
+
+                    st.success("AI 3D objekt bez pozadí je hotový!")
+                    st.plotly_chart(plot_mesh_plotly(mesh), use_container_width=True)
+                    st.download_button(
+                        label="⬇️ Stáhnout AI model (.STL)",
+                        data=stl_bytes,
+                        file_name="ai_3d_model.stl",
+                        mime="application/octet-stream",
+                    )
+                except Exception as e:
+                    st.error(f"Veřejný AI server teď neodpověděl nebo je přetížený: {e}")
+        else:
+            st.markdown(
+                """
+                <div class="panel-box" style="text-align:center; color:#94a3b8; padding: 80px 24px;">
+                    <div style="font-size:2.4rem; margin-bottom:10px;">🧊</div>
+                    Uprav si vlevo nastavení a klikni na <b>Vygenerovat 3D model</b>.<br>
+                    Tady se ti hned zobrazí otáčecí 3D náhled a tlačítko pro stažení.
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+else:
+    st.markdown(
+        """
+        <div class="panel-box" style="text-align:center; color:#94a3b8; padding: 48px 24px;">
+            👆 Nahraj fotku nebo použij kameru (nejlépe s jednobarevným pozadím) a stránka se rozdělí na přehledné nastavení a 3D náhled.
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
