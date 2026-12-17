@@ -138,4 +138,4 @@ if image is not None:
 
         if mode.startswith("Lokální"):
             max_relief = st.slider("Výška reliéfu (mm)", 1.0, 15.0, 5.0, step=0.5)
-            base_thick = st.slider("Tloušťka podstavy (mm)", 1.0, 5.0, 2.0,
+            base_thick = st.slider("Tloušťka podstavy (mm)", 1.0, 5.0, 2.0)
