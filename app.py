@@ -2,17 +2,10 @@ import io
 import os
 import tempfile
 import numpy as np
-from PIL import Image, ImageFilter
+from PIL import Image, ImageFilter, ImageOps
 import streamlit as st
 import trimesh
 import plotly.graph_objects as go
-
-# Bezpečný import rembg (aby aplikace NIKDY nespadla na "Oh no.")
-try:
-    from rembg import remove as rembg_remove
-    HAS_REMBG = True
-except Exception:
-    HAS_REMBG = False
 
 # ---------------------------------------------------------
 # 1. NASTAVENÍ STRÁNKY A MESHY AI DESIGN
@@ -27,18 +20,14 @@ st.set_page_config(
 st.markdown(
     """
     <style>
-    /* Pozadí ve stylu Meshy AI (hluboká smaragdově černá) */
     .stApp {
         background: radial-gradient(circle at 50% 0%, #0d2b22 0%, #061310 42%, #030706 100%);
         color: #f1f5f9;
         font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
     }
-
-    /* Skrytí horní lišty Streamlitu pro čistý vzhled */
     header[data-testid="stHeader"] {background: transparent;}
-    .block-container {max-width: 820px; padding-top: 2.5rem; padding-bottom: 3rem;}
+    .block-container {max-width: 860px; padding-top: 2.2rem; padding-bottom: 3rem;}
 
-    /* Hlavní nadpis */
     .meshy-title {
         text-align: center;
         font-size: 2.6rem;
@@ -47,8 +36,6 @@ st.markdown(
         margin-bottom: 1.2rem;
         letter-spacing: -0.5px;
     }
-
-    /* Přepínač režimu (pill) */
     div[role="radiogroup"] {
         display: flex;
         justify-content: center;
@@ -65,21 +52,13 @@ st.markdown(
         border-radius: 999px !important;
         margin: 0 !important;
     }
-
-    /* Hlavní upload box se zelenou září */
     [data-testid="stFileUploader"] {
         background: #020504;
         border: 1.5px solid #2dd4bf;
         border-radius: 20px;
-        padding: 36px 20px;
+        padding: 32px 20px;
         box-shadow: 0 0 28px rgba(45, 212, 191, 0.18), inset 0 0 24px rgba(16, 185, 129, 0.08);
-        transition: box-shadow 0.2s ease;
     }
-    [data-testid="stFileUploader"]:hover {
-        box-shadow: 0 0 36px rgba(163, 230, 53, 0.25);
-    }
-
-    /* Limetkově zelené tlačítko Generovat -> */
     div.stButton > button {
         background: #c6f34b !important;
         color: #050a08 !important;
@@ -90,14 +69,7 @@ st.markdown(
         font-size: 1rem !important;
         width: 100%;
         box-shadow: 0 0 20px rgba(198, 243, 75, 0.35) !important;
-        transition: transform 0.15s ease, filter 0.15s ease !important;
     }
-    div.stButton > button:hover {
-        transform: translateY(-1px);
-        filter: brightness(1.06);
-    }
-
-    /* Tlačítka pro stažení */
     div.stDownloadButton > button {
         background: rgba(198, 243, 75, 0.12) !important;
         color: #c6f34b !important;
@@ -106,14 +78,11 @@ st.markdown(
         font-weight: 700 !important;
         width: 100%;
     }
-
-    /* Čistý panel s výsledkem */
     .result-card {
         background: rgba(8, 20, 17, 0.78);
         border: 1px solid rgba(45, 212, 191, 0.22);
         border-radius: 18px;
         padding: 16px;
-        margin-top: 18px;
     }
     </style>
     """,
@@ -122,43 +91,71 @@ st.markdown(
 
 
 # ---------------------------------------------------------
-# 2. FUNKCE PRO OŘEZ POZADÍ A 3D GENEROVÁNÍ
+# 2. CHYTRÝ OŘEZ POZADÍ A VYLEPŠENÝ 3D RELIÉF (BEZ REMBG)
 # ---------------------------------------------------------
-@st.cache_data(show_spinner=False)
-def extract_object(image_bytes: bytes, use_rembg: bool) -> Image.Image:
-    img = Image.open(io.BytesIO(image_bytes)).convert("RGBA")
-    if use_rembg and HAS_REMBG:
-        out = rembg_remove(img)
-        bbox = out.getbbox()
-        return out.crop(bbox) if bbox else out
-    return img
+def smart_bg_mask(rgb_img: Image.Image, tolerance: int = 38) -> np.ndarray:
+    """Odstraní pozadí porovnáním s barvou okrajů (bez potřeby rembg)."""
+    arr = np.asarray(rgb_img, dtype=np.float32)
+    h, w, _ = arr.shape
+    b = max(3, min(h, w) // 18)
+
+    border_pixels = np.concatenate(
+        [
+            arr[:b, :b].reshape(-1, 3),
+            arr[:b, -b:].reshape(-1, 3),
+            arr[-b:, :b].reshape(-1, 3),
+            arr[-b:, -b:].reshape(-1, 3),
+        ],
+        axis=0,
+    )
+    bg_color = np.median(border_pixels, axis=0)
+    dist = np.linalg.norm(arr - bg_color, axis=2)
+    mask = dist > tolerance
+
+    mask_img = Image.fromarray((mask * 255).astype(np.uint8)).filter(ImageFilter.MedianFilter(size=5))
+    return np.asarray(mask_img) >= 128
 
 
-def build_relief_mesh(
-    rgba_img: Image.Image,
-    res: int = 110,
+def build_pro_relief(
+    raw_bytes: bytes,
+    res: int = 120,
     width_mm: float = 80.0,
-    height_mm: float = 6.0,
+    height_mm: float = 7.0,
     base_mm: float = 1.5,
     invert: bool = True,
     smooth: bool = True,
-) -> trimesh.Trimesh:
-    s = res / max(rgba_img.size)
-    w, h = max(20, int(rgba_img.size[0] * s)), max(20, int(rgba_img.size[1] * s))
-    img = rgba_img.resize((w, h), Image.Resampling.LANCZOS)
+    contrast_boost: float = 1.35,
+    remove_bg: bool = True,
+    bg_tolerance: int = 38,
+) -> tuple[trimesh.Trimesh, Image.Image]:
+    img = Image.open(io.BytesIO(raw_bytes)).convert("RGBA")
 
-    alpha = np.asarray(img)[:, :, 3]
-    mask = alpha >= 128 if np.any(alpha < 250) else np.ones((h, w), dtype=bool)
+    s = res / max(img.size)
+    w, h = max(24, int(img.size[0] * s)), max(24, int(img.size[1] * s))
+    img_res = img.resize((w, h), Image.Resampling.LANCZOS)
 
-    gray = img.convert("L")
+    alpha = np.asarray(img_res)[:, :, 3]
+    if np.any(alpha < 240):
+        mask = alpha >= 128
+    elif remove_bg:
+        mask = smart_bg_mask(img_res.convert("RGB"), tolerance=bg_tolerance)
+        if np.sum(mask) < 0.03 * w * h:
+            mask = np.ones((h, w), dtype=bool)
+    else:
+        mask = np.ones((h, w), dtype=bool)
+
+    gray = img_res.convert("L")
+    gray = ImageOps.autocontrast(gray, cutoff=2)
     if smooth:
-        gray = gray.filter(ImageFilter.GaussianBlur(radius=0.8))
+        gray = gray.filter(ImageFilter.GaussianBlur(radius=0.7))
 
     lum = np.asarray(gray, dtype=np.float32) / 255.0
     if invert:
         lum = 1.0 - lum
 
+    lum = np.power(np.clip(lum, 0.0, 1.0), 1.0 / contrast_boost)
     z_top = base_mm + lum * height_mm
+
     xs = np.linspace(0, width_mm, w)
     ys = np.linspace(width_mm * (h / w), 0, h)
     X, Y = np.meshgrid(xs, ys)
@@ -179,14 +176,18 @@ def build_relief_mesh(
             t00, t01, t10, t11 = idx(r, c), idx(r, c + 1), idx(r + 1, c), idx(r + 1, c + 1)
             b00, b01, b10, b11 = idx(r, c, 1), idx(r, c + 1, 1), idx(r + 1, c, 1), idx(r + 1, c + 1, 1)
             faces += [[t00, t10, t01], [t01, t10, t11], [b00, b01, b10], [b01, b11, b10]]
+
             if r == 0 or not active[r - 1, c]: faces += [[t00, t01, b00], [t01, b01, b00]]
             if r == h - 2 or not active[r + 1, c]: faces += [[t10, b10, t11], [t11, b10, b11]]
             if c == 0 or not active[r, c - 1]: faces += [[t00, b00, t10], [t10, b00, b10]]
             if c == w - 2 or not active[r, c + 1]: faces += [[t01, t11, b01], [t11, b11, b01]]
 
-    mesh = trimesh.Trimesh(vertices=verts, faces=np.array(faces), process=True)
+    mesh = trimesh.Trimesh(vertices=verts, faces=np.array(faces, dtype=np.int64), process=True)
     mesh.remove_unreferenced_vertices()
-    return mesh
+
+    preview_rgba = np.asarray(img_res).copy()
+    preview_rgba[:, :, 3] = np.where(mask, 255, 25)
+    return mesh, Image.fromarray(preview_rgba)
 
 
 def render_3d(mesh: trimesh.Trimesh) -> go.Figure:
@@ -197,8 +198,8 @@ def render_3d(mesh: trimesh.Trimesh) -> go.Figure:
                 x=v[:, 0], y=v[:, 1], z=v[:, 2],
                 i=f[:, 0], j=f[:, 1], k=f[:, 2],
                 color="#c6f34b",
-                opacity=0.96,
-                lighting=dict(ambient=0.45, diffuse=0.85, roughness=0.35, specular=0.4),
+                opacity=0.98,
+                lighting=dict(ambient=0.45, diffuse=0.88, roughness=0.3, specular=0.45),
             )
         ]
     )
@@ -235,7 +236,6 @@ uploaded = st.file_uploader(
     label_visibility="collapsed",
 )
 
-# Spodní ovládací lišta jako na Meshy AI
 c_opt1, c_opt2, c_opt3, c_btn = st.columns([1.2, 1.2, 0.9, 1.2], vertical_alignment="center")
 with c_opt1:
     detail_choice = st.selectbox(
@@ -254,39 +254,43 @@ with c_opt2:
     )
 with c_opt3:
     with st.popover("⚙️"):
-        height_mm = st.slider("Výška reliéfu (mm)", 1.0, 15.0, 6.0, 0.5)
+        remove_bg = st.checkbox("Odstranit pozadí", value=True)
+        bg_tolerance = st.slider("Citlivost ořezu", 10, 110, 38, 2)
+        height_mm = st.slider("Výška reliéfu (mm)", 2.0, 20.0, 7.0, 0.5)
         base_mm = st.slider("Podstava (mm)", 0.5, 5.0, 1.5, 0.5)
-        invert = st.checkbox("Invertovat výšku (pro černý objekt)", value=True)
+        contrast_boost = st.slider("Hloubka / kontrast", 0.7, 2.2, 1.35, 0.05)
+        invert = st.checkbox("Invertovat (pro tmavý objekt)", value=True)
         smooth = st.checkbox("Vyhladit povrch", value=True)
-        use_rembg = st.checkbox("AI ořez pozadí", value=HAS_REMBG, disabled=not HAS_REMBG)
 with c_btn:
     generate = st.button("Generovat →")
 
-res_map = {"Střední detail": 80, "Vysoká detailnost": 120, "Ultra detail": 160}
+res_map = {"Střední detail": 90, "Vysoká detailnost": 130, "Ultra detail": 170}
 
 # ---------------------------------------------------------
 # 4. ZPRACOVÁNÍ A 3D VÝSLEDEK
 # ---------------------------------------------------------
 if uploaded is not None:
     raw = uploaded.getvalue()
-    preview_col1, preview_col2 = st.columns([1, 1.4], gap="medium")
+    col1, col2 = st.columns([1, 1.4], gap="medium")
 
-    with preview_col1:
-        st.image(raw, caption="Nahraný obrázek", use_container_width=True)
+    with col1:
+        st.image(raw, caption="Nahraná fotka", use_container_width=True)
 
-    with preview_col2:
+    with col2:
         if generate:
             if mode.startswith("✨"):
-                with st.spinner("Vyřezávám objekt a tvořím 3D model..."):
-                    obj_img = extract_object(raw, use_rembg)
-                    mesh = build_relief_mesh(
-                        obj_img,
+                with st.spinner("Vyřezávám objekt, zesiluji detaily a tvořím 3D model..."):
+                    mesh, mask_preview = build_pro_relief(
+                        raw,
                         res=res_map[detail_choice],
                         width_mm=float(width_mm),
                         height_mm=float(height_mm),
                         base_mm=float(base_mm),
                         invert=invert,
                         smooth=smooth,
+                        contrast_boost=float(contrast_boost),
+                        remove_bg=remove_bg,
+                        bg_tolerance=int(bg_tolerance),
                     )
                     stl_buf = io.BytesIO()
                     mesh.export(stl_buf, file_type="stl")
@@ -295,6 +299,9 @@ if uploaded is not None:
 
                 st.plotly_chart(render_3d(mesh), use_container_width=True)
                 st.caption(f"Hotovo • {len(mesh.faces):,} trojúhelníků • šířka {width_mm} mm")
+
+                with st.expander("Zobrazit náhled ořezu pozadí"):
+                    st.image(mask_preview, use_container_width=True)
 
                 d1, d2 = st.columns(2)
                 with d1:
@@ -305,7 +312,7 @@ if uploaded is not None:
                 try:
                     from gradio_client import Client, handle_file
 
-                    with st.spinner("AI generuje 3D objekt ze všech stran (30–60 s)..."):
+                    with st.spinner("AI generuje plné 3D ze všech stran (30–60 s)..."):
                         with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
                             tmp.write(raw)
                             tmp_path = tmp.name
@@ -314,7 +321,18 @@ if uploaded is not None:
                         result = client.predict(handle_file(tmp_path), True, 0.85, api_name="/generate")
                         os.remove(tmp_path)
 
-                    model_path = result[1] if isinstance(result, (list, tuple)) and len(result) > 1 else result
+                    model_path = None
+                    if isinstance(result, (list, tuple)):
+                        for item in result:
+                            if isinstance(item, str) and item.lower().endswith((".obj", ".glb", ".stl", ".ply")):
+                                model_path = item
+                                break
+                    elif isinstance(result, str):
+                        model_path = result
+
+                    if not model_path:
+                        raise ValueError("AI server nevrátil žádný 3D soubor.")
+
                     mesh = trimesh.load(model_path, force="mesh")
                     stl_buf = io.BytesIO()
                     mesh.export(stl_buf, file_type="stl")
@@ -322,11 +340,12 @@ if uploaded is not None:
                     st.plotly_chart(render_3d(mesh), use_container_width=True)
                     st.download_button("⬇️ Stáhnout AI STL", stl_buf.getvalue(), "ai_model.stl", "application/octet-stream")
                 except Exception as e:
-                    st.error(f"Veřejný AI server je teď přetížený: {e}")
+                    st.error(f"Veřejný AI server TripoSR teď neodpověděl nebo je přetížený: {e}")
         else:
             st.markdown(
                 '<div class="result-card" style="text-align:center;color:#94a3b8;padding:60px 20px;">'
-                'Klikni na zelené tlačítko <b>Generovat →</b> a tady se objeví tvůj 3D model.'
+                'Tip: pro nejlepší výsledek vyfoť objekt na jednobarevném pozadí nebo nahraj PNG bez pozadí.<br>'
+                'Pak klikni na <b>Generovat →</b>.'
                 '</div>',
                 unsafe_allow_html=True,
             )
