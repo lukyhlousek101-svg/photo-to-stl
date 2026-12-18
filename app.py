@@ -1,6 +1,9 @@
 import base64
 import io
+import os
+import tempfile
 import time
+import cv2
 import numpy as np
 import requests
 from PIL import Image, ImageFilter, ImageOps
@@ -9,7 +12,7 @@ import trimesh
 import plotly.graph_objects as go
 from streamlit_cropper import st_cropper
 
-st.set_page_config(page_title="Photo to STL Pro | Multi-View 3D Studio", page_icon="🧊", layout="wide", initial_sidebar_state="collapsed")
+st.set_page_config(page_title="Photo to STL Pro | 3D Scanner Studio", page_icon="🧊", layout="wide", initial_sidebar_state="collapsed")
 
 st.markdown("""
 <style>
@@ -29,13 +32,16 @@ div.stDownloadButton > button { background: rgba(198,243,75,0.12) !important; co
 </style>
 """, unsafe_allow_html=True)
 
-def postprocess_mesh(mesh, size_mm=80.0, rot_ai=False):
+def postprocess_mesh(mesh, size_mm=80.0, rot_ai=False, smooth_iters=2):
     m = mesh.copy()
     try: m.update_faces(m.nondegenerate_faces())
     except Exception: pass
     try: m.update_faces(m.unique_faces())
     except Exception: pass
     m.remove_unreferenced_vertices()
+    if smooth_iters > 0 and len(m.vertices) > 0:
+        try: trimesh.smoothing.filter_laplacian(m, lamb=0.45, iterations=smooth_iters)
+        except Exception: pass
     if rot_ai: m.apply_transform(trimesh.transformations.rotation_matrix(np.radians(90), [1, 0, 0]))
     md = float(np.max(m.extents))
     if md > 1e-5: m.apply_scale(size_mm / md)
@@ -122,56 +128,74 @@ def extract_obj(raw, tol=38, invert=True, rem_bg=True, largest=True, fill=True):
         mask, img = mask[y0:y1, x0:x1], img.crop((x0, y0, x1, y1))
     return img, mask
 
-def hmap(img, tw, th, inv, gamma, smooth, sharp):
-    g = ImageOps.autocontrast(img.resize((tw, th), Image.Resampling.LANCZOS).convert("L"), cutoff=2)
-    if sharp > 0: g = g.filter(ImageFilter.UnsharpMask(1.0, sharp, 2))
-    if smooth > 0: g = g.filter(ImageFilter.GaussianBlur(smooth))
-    lum = np.asarray(g, dtype=np.float32) / 255.0
-    return np.power(np.clip(1.0 - lum if inv else lum, 0.0, 1.0), gamma)
+def mask_to_square(mask, n):
+    h, w = mask.shape
+    scale = (n - 4) / max(h, w)
+    nw, nh = max(1, int(w * scale)), max(1, int(h * scale))
+    resized = np.asarray(Image.fromarray((mask * 255).astype(np.uint8)).resize((nw, nh), Image.Resampling.NEAREST)) >= 128
+    canvas = np.zeros((n, n), dtype=bool)
+    y0, x0 = (n - nh) // 2, (n - nw) // 2
+    canvas[y0:y0+nh, x0:x0+nw] = resized
+    return canvas
 
-def build_mv(f_raw, b_raw=None, l_raw=None, r_raw=None, res=240, w_mm=80.0, h_mm=14.0, base_mm=2.0, inv=True, rem_bg=True, tol=38, gamma=0.78, smooth=0.7, sharp=120, bevel=True, dbl=True, largest=True, fill=True):
-    f_img, f_mask = extract_obj(f_raw, tol, inv, rem_bg, largest, fill)
-    sc = res / max(f_img.size)
-    w, h = max(56, int(f_img.size[0]*sc)), max(56, int(f_img.size[1]*sc))
-    mask = np.asarray(Image.fromarray((f_mask*255).astype(np.uint8)).resize((w, h), Image.Resampling.NEAREST)) >= 128
-    lf = hmap(f_img, w, h, inv, gamma, smooth, sharp)
-    if bevel and rem_bg:
-        ew = np.asarray(Image.fromarray((mask*255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(1.6)), dtype=np.float32) / 255.0
-        lf *= np.clip(ew * 1.15, 0.0, 1.0)
-    sp = np.ones((h, 1), dtype=np.float32)
-    if l_raw or r_raw:
-        _, sm = extract_obj(l_raw or r_raw, tol, inv, rem_bg, largest, fill)
-        rw = np.sum(np.asarray(Image.fromarray((sm*255).astype(np.uint8)).resize((w, h), Image.Resampling.NEAREST)) >= 128, axis=1).astype(np.float32)
-        if np.max(rw) > 0: sp = np.clip(rw / np.max(rw), 0.2, 1.0)[:, None]
-    if b_raw:
-        b_img, _ = extract_obj(b_raw, tol, inv, rem_bg, largest, fill)
-        lb = np.fliplr(hmap(b_img, w, h, inv, gamma, smooth, sharp))
-        zt, zb = (base_mm*0.5 + lf*h_mm)*sp, -(base_mm*0.5 + lb*h_mm)*sp
-    elif dbl:
-        zt, zb = (base_mm*0.5 + lf*h_mm)*sp, -(base_mm*0.5 + lf*h_mm)*sp
-    else:
-        zt, zb = (base_mm + lf*h_mm)*sp, np.zeros_like(lf)
-    X, Y = np.meshgrid(np.linspace(0, w_mm*(w/max(w,h)), w), np.linspace(w_mm*(h/max(w,h)), 0, h))
-    n = w * h
-    verts = np.vstack([np.column_stack([X.ravel(), Y.ravel(), zt.ravel()]), np.column_stack([X.ravel(), Y.ravel(), zb.ravel()])])
-    ri, ci = np.meshgrid(np.arange(h-1), np.arange(w-1), indexing="ij")
-    act = mask[:-1,:-1] & mask[:-1,1:] & mask[1:,:-1] & mask[1:,1:]
-    r, c = ri[act], ci[act]
-    t00, t01, t10, t11 = r*w+c, r*w+c+1, r*w+c+w, r*w+c+w+1
-    b00, b01, b10, b11 = t00+n, t01+n, t10+n, t11+n
-    ft = np.vstack([np.column_stack([t00,t10,t01]), np.column_stack([t01,t10,t11])])
-    fb = np.vstack([np.column_stack([b00,b01,b10]), np.column_stack([b01,b11,b10])])
-    pa = np.pad(act, 1, constant_values=False)
-    def wl(cond, a, b, c_, d):
-        rr, cc = ri[cond], ci[cond]
-        if len(rr) == 0: return np.empty((0, 3), dtype=np.int64)
-        bs = rr*w+cc
-        return np.vstack([np.column_stack([bs+a,bs+b,bs+c_]), np.column_stack([bs+b,bs+d,bs+c_])])
-    walls = [wl(act & ~pa[:-2,1:-1],0,1,n,n+1), wl(act & ~pa[2:,1:-1],w,w+n,w+1,w+n+1), wl(act & ~pa[1:-1,:-2],0,n,w,w+n), wl(act & ~pa[1:-1,2:],1,w+1,n+1,w+n+1)]
-    mesh = postprocess_mesh(trimesh.Trimesh(vertices=verts, faces=np.vstack([ft, fb]+walls), process=True), w_mm, False)
-    prv = np.asarray(f_img.resize((w, h), Image.Resampling.LANCZOS)).copy()
-    prv[:, :, 3] = np.where(mask, 255, 25)
-    return mesh, Image.fromarray(prv)
+def extract_sharp_frames(video_bytes, num_frames=8):
+    """Rozdělí video na úseky a z každého vybere nejostřejší snímek."""
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".mp4") as tmp:
+        tmp.write(video_bytes)
+        tmp_path = tmp.name
+    cap = cv2.VideoCapture(tmp_path)
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    if total < num_frames:
+        cap.release(); os.unlink(tmp_path)
+        raise RuntimeError("Video je příliš krátké.")
+
+    seg = total // num_frames
+    frames_bytes = []
+    for i in range(num_frames):
+        start, end = i * seg, min(total, (i + 1) * seg)
+        step = max(1, (end - start) // 6)
+        best_score, best_frame = -1.0, None
+        for idx in range(start, end, step):
+            cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+            ok, frm = cap.read()
+            if not ok: continue
+            gray = cv2.cvtColor(frm, cv2.COLOR_BGR2GRAY)
+            score = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+            if score > best_score:
+                best_score, best_frame = score, frm
+        if best_frame is not None:
+            rgb = cv2.cvtColor(best_frame, cv2.COLOR_BGR2RGB)
+            buf = io.BytesIO()
+            Image.fromarray(rgb).save(buf, format="PNG")
+            frames_bytes.append(buf.getvalue())
+    cap.release()
+    os.unlink(tmp_path)
+    return frames_bytes
+
+def build_visual_hull_angles(frames_with_angles, vox_res=56, size_mm=80.0, inv=True, tol=38, largest=True, fill=True, smooth_iters=3):
+    """Skutečný 3D Visual Hull ze seznamu (raw_bytes, úhel_ve_stupních) kolem osy Z."""
+    vol = np.ones((vox_res, vox_res, vox_res), dtype=bool)
+    coords = np.linspace(-1.0, 1.0, vox_res, dtype=np.float32)
+    X, Y = np.meshgrid(coords, coords, indexing="ij")
+    first_mask = None
+
+    for raw, deg in frames_with_angles:
+        _, m = extract_obj(raw, tol, inv, True, largest, fill)
+        sq = np.flipud(mask_to_square(m, vox_res))  # [Z, U]
+        if first_mask is None:
+            first_mask = np.flipud(sq)
+        rad = np.radians(deg)
+        u = X * np.cos(rad) + Y * np.sin(rad)
+        ui = np.clip(((u + 1.0) * 0.5 * (vox_res - 1)).round().astype(np.int32), 0, vox_res - 1)
+        # Promítnutí 2D siluety [Z, U] do 3D [X, Y, Z]
+        proj = sq[:, ui].transpose(1, 2, 0)
+        vol &= proj
+
+    if not np.any(vol):
+        raise RuntimeError("Průnik pohledů je prázdný – zkus upravit citlivost ořezu pozadí nebo světlo.")
+
+    mesh = trimesh.voxel.VoxelGrid(encoding=vol).marching_cubes
+    return postprocess_mesh(mesh, size_mm=size_mm, rot_ai=False, smooth_iters=smooth_iters), Image.fromarray((first_mask * 255).astype(np.uint8))
 
 def meshy_gen(key, raw, topo="triangle"):
     hd = {"Authorization": f"Bearer {key.strip()}"}
@@ -207,86 +231,106 @@ def render_3d(mesh, style="Limetkový neon"):
     return fig
 
 st.markdown('<div class="hero-title">Co vytvoříte ve <span>3D</span>?</div>', unsafe_allow_html=True)
-st.markdown('<div class="hero-sub">Multi-View (až 4 pohledy) • interaktivní ořez myší • zalepení děr • STL / OBJ / GLB</div>', unsafe_allow_html=True)
-mode = st.radio("", ["💎 Lokální HD 3D (Multi-View, zdarma)", "🤖 Meshy AI API (vyžaduje platný klíč)"], horizontal=True, label_visibility="collapsed")
+st.markdown('<div class="hero-sub">360° sken z videa (auto výběr ostrých snímků) • Visual Hull (4 fotky) • STL / OBJ / GLB</div>', unsafe_allow_html=True)
+
+mode = st.radio(
+    "",
+    ["🎥 360° Sken z videa (zdarma)", "🧊 Fotky (4 pohledy, zdarma)", "🤖 Meshy AI API (klíč)"],
+    horizontal=True,
+    label_visibility="collapsed",
+)
+
 left_col, right_col = st.columns([1.08, 1.32], gap="large")
 
 with left_col:
     st.markdown('<div class="studio-card">', unsafe_allow_html=True)
     api_key = st.text_input("🔑 Meshy AI API klíč (msy_...)", type="password", placeholder="msy_...") if mode.startswith("🤖") else ""
-    st.markdown("**Nahraj 1–4 pohledy na objekt** *(hlavní je přední)*")
-    m1, m2 = st.columns(2, gap="small")
-    with m1: st.markdown('<div class="slot-label">📸 Zepředu (hlavní)</div>', unsafe_allow_html=True); img_f = st.file_uploader("F", type=["jpg","jpeg","png"], key="f", label_visibility="collapsed")
-    with m2: st.markdown('<div class="slot-label">🔄 Zezadu (volitelné)</div>', unsafe_allow_html=True); img_b = st.file_uploader("B", type=["jpg","jpeg","png"], key="b", label_visibility="collapsed")
-    m3, m4 = st.columns(2, gap="small")
-    with m3: st.markdown('<div class="slot-label">⬅️ Zleva (volitelné)</div>', unsafe_allow_html=True); img_l = st.file_uploader("L", type=["jpg","jpeg","png"], key="l", label_visibility="collapsed")
-    with m4: st.markdown('<div class="slot-label">➡️ Zprava (volitelné)</div>', unsafe_allow_html=True); img_r = st.file_uploader("R", type=["jpg","jpeg","png"], key="r", label_visibility="collapsed")
 
-    scope = st.radio("Co chceš vygenerovat?", ["✂️ Jen objekt (ořez)", "🖼️ Celá fotka"], horizontal=True)
-    f_bytes, crop_m, tol, largest, fill = (img_f.getvalue() if img_f else None), "🤖 Auto", 38, True, True
-    if img_f and scope.startswith("✂️"):
-        crop_m = st.radio("Jak oříznout?", ["🤖 Automatický ořez", "📐 Ruční ořez (myší)"], horizontal=True)
-        if crop_m.startswith("📐"):
-            st.caption("Táhni a roztahuj limetkový rámeček myší kolem objektu:")
-            img_for_crop = Image.open(io.BytesIO(img_f.getvalue())).convert("RGB")
-            cropped_img = st_cropper(img_for_crop, realtime_update=True, box_color="#c6f34b", aspect_ratio=None, key="interactive_cropper")
-            buf = io.BytesIO(); cropped_img.save(buf, format="PNG")
-            f_bytes = buf.getvalue()
-            st.image(cropped_img, caption="Výřez, který půjde do 3D", width=220)
-        else:
-            tol = st.slider("Citlivost ořezu pozadí", 10, 110, 38, 2)
-            fc1, fc2 = st.columns(2)
-            with fc1: largest = st.checkbox("Jen největší objekt", value=True)
-            with fc2: fill = st.checkbox("Zalepit díry uvnitř", value=True)
+    video_file = None
+    img_f = img_b = img_l = img_r = None
+    f_bytes = None
+    n_frames = 8
+
+    if mode.startswith("🎥"):
+        st.markdown("**Natoč mobilem krátké video (5–10 s), jak obcházíš objekt dokola**")
+        video_file = st.file_uploader("Nahraj video (MP4 / MOV)", type=["mp4", "mov", "avi"])
+        n_frames = st.slider("Počet automaticky vybraných ostrých snímků", 4, 16, 8, 2)
+        if video_file is not None:
+            st.video(video_file)
+    else:
+        st.markdown("**Nahraj pohledy na objekt** *(pro přesný 3D tvar nahraj aspoň **Zepředu** + **Zleva**)*")
+        m1, m2 = st.columns(2, gap="small")
+        with m1: st.markdown('<div class="slot-label">📸 Zepředu (hlavní)</div>', unsafe_allow_html=True); img_f = st.file_uploader("F", type=["jpg","jpeg","png"], key="f", label_visibility="collapsed")
+        with m2: st.markdown('<div class="slot-label">🔄 Zezadu (volitelné)</div>', unsafe_allow_html=True); img_b = st.file_uploader("B", type=["jpg","jpeg","png"], key="b", label_visibility="collapsed")
+        m3, m4 = st.columns(2, gap="small")
+        with m3: st.markdown('<div class="slot-label">⬅️ Zleva (hloubka 3D)</div>', unsafe_allow_html=True); img_l = st.file_uploader("L", type=["jpg","jpeg","png"], key="l", label_visibility="collapsed")
+        with m4: st.markdown('<div class="slot-label">➡️ Zprava (volitelné)</div>', unsafe_allow_html=True); img_r = st.file_uploader("R", type=["jpg","jpeg","png"], key="r", label_visibility="collapsed")
+        f_bytes = img_f.getvalue() if img_f else None
+        if img_f:
+            crop_m = st.radio("Ořez hlavní fotky:", ["🤖 Automatický", "📐 Ruční (myší)"], horizontal=True)
+            if crop_m.startswith("📐"):
+                st.caption("Táhni a roztahuj rámeček myší:")
+                cr_img = st_cropper(Image.open(io.BytesIO(img_f.getvalue())).convert("RGB"), realtime_update=True, box_color="#c6f34b", aspect_ratio=None, key="crop_f")
+                buf = io.BytesIO(); cr_img.save(buf, format="PNG")
+                f_bytes = buf.getvalue()
+
+    tol = st.slider("Citlivost ořezu pozadí", 10, 110, 38, 2)
+    fc1, fc2 = st.columns(2)
+    with fc1: largest = st.checkbox("Jen největší objekt", value=True)
+    with fc2: fill = st.checkbox("Zalepit díry uvnitř", value=True)
 
     c1, c2 = st.columns(2)
     with c1: t_mm = st.slider("Velikost modelu (mm)", 30, 200, 80, 5)
     with c2:
         if mode.startswith("🤖"): topo = st.selectbox("Síť", ["triangle", "quad"])
-        else: res = st.selectbox("Rozlišení (po ořezu)", [180, 240, 320, 400], index=1, format_func=lambda x: f"{x} px (HD)")
+        else: vox_res = st.selectbox("Hustota 3D tvaru (Voxel)", [40, 56, 72, 92], index=1, format_func=lambda x: f"{x}×{x}×{x}")
 
-    if not mode.startswith("🤖"):
-        dbl = st.checkbox("🪙 Oboustranný 3D model (plný objem)", value=True)
-        with st.expander("⚙️ Pokročilé nastavení"):
-            h_mm = st.slider("Hloubka / tloušťka (mm)", 4.0, 30.0, 14.0, 0.5)
-            base_mm = st.slider("Základna (mm)", 0.5, 6.0, 2.0, 0.5)
-            gamma = st.slider("Gamma", 0.4, 1.5, 0.78, 0.05)
-            smooth = st.slider("Vyhlazení", 0.0, 2.5, 0.7, 0.1)
-            sharp = st.slider("Doostření detailů", 0, 250, 120, 10)
-            bevel = st.checkbox("Zkosené hrany (Bevel)", value=True)
-            inv = st.checkbox("Invertovat (tmavý objekt)", value=True)
+    with st.expander("⚙️ Nastavení vyhlazení a siluety"):
+        smooth_it = st.slider("Vyhlazení povrchu (Laplacian)", 0, 8, 3, 1)
+        inv = st.checkbox("Invertovat (pro tmavý objekt)", value=True)
 
     name = st.text_input("Název souboru", value="muj_3d_model")
-    gen = st.button("Generovat 3D model →", disabled=(img_f is None))
+    can_gen = (video_file is not None) if mode.startswith("🎥") else (img_f is not None)
+    gen = st.button("Generovat 3D model →", disabled=(not can_gen))
     st.markdown("</div>", unsafe_allow_html=True)
 
 with right_col:
     st.markdown('<div class="studio-card">', unsafe_allow_html=True)
     vstyle = st.selectbox("Styl", ["Limetkový neon", "Hlína (Clay)", "Tyrkysový kov", "Drátěný (Wireframe)"], label_visibility="collapsed")
-    if gen and f_bytes:
-        vc = sum(x is not None for x in [img_f, img_b, img_l, img_r])
-        if mode.startswith("🤖") and api_key.strip():
-            try:
-                mesh = postprocess_mesh(meshy_gen(api_key, f_bytes, topo), float(t_mm), True)
-                st.session_state.update({"m": mesh, "n": name, "e": "Meshy AI", "mk": None})
-            except Exception as ex: st.error(f"Meshy AI selhalo: {ex}")
-        else:
-            with st.spinner(f"Generuji Multi-View 3D model ({vc}/4 pohledů)..."):
-                mesh, mk = build_mv(
-                    f_bytes, img_b.getvalue() if img_b else None, img_l.getvalue() if img_l else None, img_r.getvalue() if img_r else None,
-                    int(res) if not mode.startswith("🤖") else 240, float(t_mm), float(h_mm) if not mode.startswith("🤖") else 14.0,
-                    float(base_mm) if not mode.startswith("🤖") else 2.0, inv if not mode.startswith("🤖") else True, scope.startswith("✂️"),
-                    int(tol), float(gamma) if not mode.startswith("🤖") else 0.78, float(smooth) if not mode.startswith("🤖") else 0.7,
-                    int(sharp) if not mode.startswith("🤖") else 120, bevel if not mode.startswith("🤖") else True, dbl if not mode.startswith("🤖") else True,
-                    largest, fill,
-                )
-                st.session_state.update({"m": mesh, "n": name, "e": f"Lokální HD ({vc}/4)", "mk": mk})
+    if gen:
+        try:
+            if mode.startswith("🎥") and video_file is not None:
+                with st.spinner(f"Vybírám {n_frames} nejostřejších snímků z videa a skládám 3D tvar..."):
+                    extracted = extract_sharp_frames(video_file.getvalue(), num_frames=int(n_frames))
+                    angles = np.linspace(0, 360, len(extracted), endpoint=False)
+                    pairs = list(zip(extracted, angles))
+                    mesh, mk = build_visual_hull_angles(pairs, int(vox_res), float(t_mm), inv, int(tol), largest, fill, int(smooth_it))
+                    st.session_state.update({"m": mesh, "n": name, "e": f"360° Video ({len(extracted)} snímků)", "mk": mk, "frames": extracted})
+            elif mode.startswith("🤖") and api_key.strip() and f_bytes:
+                mesh = postprocess_mesh(meshy_gen(api_key, f_bytes, topo), float(t_mm), True, smooth_iters=0)
+                st.session_state.update({"m": mesh, "n": name, "e": "Meshy AI", "mk": None, "frames": None})
+            elif f_bytes:
+                pairs = [(f_bytes, 0)]
+                if img_l: pairs.append((img_l.getvalue(), 90))
+                if img_b: pairs.append((img_b.getvalue(), 180))
+                if img_r: pairs.append((img_r.getvalue(), 270))
+                with st.spinner(f"Počítám 3D Visual Hull ({len(pairs)} pohledů)..."):
+                    mesh, mk = build_visual_hull_angles(pairs, int(vox_res), float(t_mm), inv, int(tol), largest, fill, int(smooth_it))
+                    st.session_state.update({"m": mesh, "n": name, "e": f"Visual Hull ({len(pairs)} pohledů)", "mk": mk, "frames": None})
+        except Exception as ex:
+            st.error(f"Chyba: {ex}")
+
     if "m" in st.session_state:
         m = st.session_state["m"]; e = m.extents
         st.markdown(f'<span class="stat-pill">✅ {st.session_state["e"]}</span><span class="stat-pill">📐 {e[0]:.1f} × {e[1]:.1f} × {e[2]:.1f} mm</span><span class="stat-pill">🔺 {len(m.faces):,} trojúhelníků</span>', unsafe_allow_html=True)
         st.plotly_chart(render_3d(m, vstyle), use_container_width=True)
-        if st.session_state.get("mk") is not None:
-            with st.expander("Zobrazit náhled ořezu (po zalepení děr)"): st.image(st.session_state["mk"], use_container_width=True)
+        if st.session_state.get("frames"):
+            with st.expander("Zobrazit automaticky vybrané ostré snímky z videa"):
+                cols = st.columns(4)
+                for idx, fb in enumerate(st.session_state["frames"]):
+                    cols[idx % 4].image(fb, use_container_width=True, caption=f"#{idx+1}")
+        elif st.session_state.get("mk") is not None:
+            with st.expander("Zobrazit použitou siluetu"): st.image(st.session_state["mk"], width=220)
         sb, ob, gb = io.BytesIO(), io.BytesIO(), io.BytesIO()
         m.export(sb, file_type="stl"); m.export(ob, file_type="obj"); m.export(gb, file_type="glb")
         fn = st.session_state.get("n", "muj_3d_model")
@@ -295,5 +339,5 @@ with right_col:
         with d2: st.download_button("⬇️ .OBJ", ob.getvalue(), f"{fn}.obj", "text/plain")
         with d3: st.download_button("⬇️ .GLB", gb.getvalue(), f"{fn}.glb", "model/gltf-binary")
     else:
-        st.markdown('<div style="text-align:center;color:#94a3b8;padding:140px 20px;"><div style="font-size:3rem;margin-bottom:12px;">🧊</div>Nahraj vlevo <b>Zepředu</b> (a případně další pohledy) a klikni na <b>Generovat 3D model →</b>.</div>', unsafe_allow_html=True)
+        st.markdown('<div style="text-align:center;color:#94a3b8;padding:140px 20px;"><div style="font-size:3rem;margin-bottom:12px;">🎥</div>Přepni nahoře na <b>360° Sken z videa</b> a nahraj krátké video, jak obcházíš objekt.<br>Aplikace sama vybere nejostřejší fotky a složí je do 3D.</div>', unsafe_allow_html=True)
     st.markdown("</div>", unsafe_allow_html=True)
