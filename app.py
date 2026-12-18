@@ -8,12 +8,12 @@ import trimesh
 import plotly.graph_objects as go
 
 # ---------------------------------------------------------
-# 1. NASTAVENÍ STRÁNKY A MESHY AI DESIGN
+# 1. NASTAVENÍ STRÁNKY A PROFI MESHY AI DESIGN
 # ---------------------------------------------------------
 st.set_page_config(
-    page_title="Photo to STL | Multi-View 3D Studio",
+    page_title="Photo to STL | Pro AI 3D Studio",
     page_icon="🧊",
-    layout="centered",
+    layout="wide",
     initial_sidebar_state="collapsed",
 )
 
@@ -21,82 +21,100 @@ st.markdown(
     """
     <style>
     .stApp {
-        background: radial-gradient(circle at 50% 0%, #0d2b22 0%, #061310 42%, #030706 100%);
+        background: radial-gradient(circle at 50% -10%, #0f362b 0%, #071612 40%, #030706 100%);
         color: #f1f5f9;
         font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
     }
     header[data-testid="stHeader"] {background: transparent;}
-    .block-container {max-width: 920px; padding-top: 2rem; padding-bottom: 3rem;}
-
-    .meshy-title {
-        text-align: center;
-        font-size: 2.6rem;
-        font-weight: 700;
-        color: #ffffff;
-        margin-bottom: 0.4rem;
-        letter-spacing: -0.5px;
+    .block-container {
+        max-width: 1120px;
+        padding-top: 1.8rem;
+        padding-bottom: 3rem;
     }
-    .meshy-sub {
+    .hero-title {
+        text-align: center;
+        font-size: 2.7rem;
+        font-weight: 800;
+        color: #ffffff;
+        margin-bottom: 0.25rem;
+        letter-spacing: -0.6px;
+    }
+    .hero-title span {
+        background: linear-gradient(90deg, #2dd4bf, #c6f34b);
+        -webkit-background-clip: text;
+        -webkit-text-fill-color: transparent;
+    }
+    .hero-sub {
         text-align: center;
         color: #94a3b8;
         font-size: 0.98rem;
-        margin-bottom: 1.4rem;
+        margin-bottom: 1.5rem;
     }
     div[role="radiogroup"] {
         display: flex;
         justify-content: center;
-        gap: 8px;
-        background: rgba(15, 25, 22, 0.85);
-        border: 1px solid rgba(255, 255, 255, 0.1);
+        gap: 6px;
+        background: rgba(10, 22, 19, 0.85);
+        border: 1px solid rgba(45, 212, 191, 0.2);
         border-radius: 999px;
         padding: 5px;
         width: fit-content;
         margin: 0 auto 1.4rem auto;
     }
     div[role="radiogroup"] label {
-        padding: 6px 16px !important;
+        padding: 6px 14px !important;
         border-radius: 999px !important;
         margin: 0 !important;
     }
+    .studio-card {
+        background: rgba(6, 15, 13, 0.78);
+        border: 1px solid rgba(45, 212, 191, 0.2);
+        border-radius: 20px;
+        padding: 18px;
+        backdrop-filter: blur(10px);
+        box-shadow: 0 12px 36px rgba(0, 0, 0, 0.45);
+    }
     [data-testid="stFileUploader"] {
         background: #020504;
-        border: 1.5px solid #2dd4bf;
-        border-radius: 18px;
+        border: 1.5px dashed #2dd4bf;
+        border-radius: 16px;
         padding: 20px 14px;
-        box-shadow: 0 0 22px rgba(45, 212, 191, 0.15), inset 0 0 18px rgba(16, 185, 129, 0.06);
+        box-shadow: inset 0 0 18px rgba(16, 185, 129, 0.08);
     }
     div.stButton > button {
         background: #c6f34b !important;
         color: #050a08 !important;
         border: none !important;
         border-radius: 999px !important;
-        padding: 0.7rem 1.8rem !important;
+        padding: 0.72rem 1.8rem !important;
         font-weight: 800 !important;
         font-size: 1rem !important;
         width: 100%;
-        box-shadow: 0 0 22px rgba(198, 243, 75, 0.35) !important;
+        box-shadow: 0 0 24px rgba(198, 243, 75, 0.35) !important;
+        transition: transform 0.15s ease, filter 0.15s ease !important;
+    }
+    div.stButton > button:hover {
+        transform: translateY(-2px);
+        filter: brightness(1.06);
     }
     div.stDownloadButton > button {
         background: rgba(198, 243, 75, 0.12) !important;
         color: #c6f34b !important;
-        border: 1px solid #c6f34b !important;
+        border: 1px solid rgba(198, 243, 75, 0.7) !important;
         border-radius: 999px !important;
         font-weight: 700 !important;
         width: 100%;
     }
-    .slot-label {
-        font-size: 0.85rem;
-        font-weight: 600;
-        color: #cbd5e1;
-        margin-bottom: 4px;
-        text-align: center;
-    }
-    .result-card {
-        background: rgba(8, 20, 17, 0.78);
-        border: 1px solid rgba(45, 212, 191, 0.22);
-        border-radius: 18px;
-        padding: 20px;
-        text-align: center;
+    .stat-pill {
+        display: inline-block;
+        background: rgba(45, 212, 191, 0.1);
+        border: 1px solid rgba(45, 212, 191, 0.25);
+        color: #a7f3d0;
+        border-radius: 999px;
+        padding: 4px 12px;
+        font-size: 0.82rem;
+        margin-right: 6px;
+        margin-bottom: 6px;
     }
     </style>
     """,
@@ -105,86 +123,152 @@ st.markdown(
 
 
 # ---------------------------------------------------------
-# 2. POMOCNÉ FUNKCE (ZPRACOVÁNÍ OBRAZŮ A 3D)
+# 2. PŘEDZPRACOVÁNÍ FOTKY A POST-PROCESSING 3D MODELU
 # ---------------------------------------------------------
-def smart_bg_mask(rgb_img: Image.Image, tolerance: int = 38) -> np.ndarray:
-    arr = np.asarray(rgb_img, dtype=np.float32)
-    h, w, _ = arr.shape
-    b = max(3, min(h, w) // 18)
-    border_pixels = np.concatenate(
-        [
-            arr[:b, :b].reshape(-1, 3),
-            arr[:b, -b:].reshape(-1, 3),
-            arr[-b:, :b].reshape(-1, 3),
-            arr[-b:, -b:].reshape(-1, 3),
-        ],
-        axis=0,
-    )
-    bg_color = np.median(border_pixels, axis=0)
-    dist = np.linalg.norm(arr - bg_color, axis=2)
-    mask = dist > tolerance
-    mask_img = Image.fromarray((mask * 255).astype(np.uint8)).filter(ImageFilter.MedianFilter(size=5))
-    return np.asarray(mask_img) >= 128
-
-
-def build_relief_fallback(raw_bytes: bytes, res: int = 120, width_mm: float = 80.0, height_mm: float = 7.0, base_mm: float = 1.5, invert: bool = True, bg_tolerance: int = 38):
+def prepare_image_for_ai(raw_bytes: bytes, enhance: bool = True, sharpen: bool = True) -> tuple[Image.Image, str]:
+    """Vycentruje fotku na čtverec a zlepší kontrast/ostrost pro AI."""
     img = Image.open(io.BytesIO(raw_bytes)).convert("RGBA")
-    s = res / max(img.size)
-    w, h = max(24, int(img.size[0] * s)), max(24, int(img.size[1] * s))
-    img_res = img.resize((w, h), Image.Resampling.LANCZOS)
 
-    mask = smart_bg_mask(img_res.convert("RGB"), tolerance=bg_tolerance)
-    if np.sum(mask) < 0.03 * w * h:
-        mask = np.ones((h, w), dtype=bool)
+    # Pokud má PNG průhlednost, ořízneme prázdné okraje
+    alpha = np.asarray(img)[:, :, 3]
+    if np.any(alpha < 240):
+        bbox = img.getbbox()
+        if bbox:
+            img = img.crop(bbox)
 
-    gray = ImageOps.autocontrast(img_res.convert("L"), cutoff=2).filter(ImageFilter.GaussianBlur(radius=0.7))
-    lum = np.asarray(gray, dtype=np.float32) / 255.0
-    if invert:
-        lum = 1.0 - lum
-    z_top = base_mm + np.power(np.clip(lum, 0.0, 1.0), 0.75) * height_mm
+    size = max(img.size)
+    pad = int(size * 0.08)
+    canvas_size = size + pad * 2
+    square = Image.new("RGBA", (canvas_size, canvas_size), (245, 245, 245, 255))
+    square.paste(img, ((canvas_size - img.width) // 2, (canvas_size - img.height) // 2), img)
 
-    xs = np.linspace(0, width_mm, w)
-    ys = np.linspace(width_mm * (h / w), 0, h)
-    X, Y = np.meshgrid(xs, ys)
-    n = w * h
-    verts = np.vstack([
-        np.column_stack([X.ravel(), Y.ravel(), z_top.ravel()]),
-        np.column_stack([X.ravel(), Y.ravel(), np.zeros(n, dtype=np.float32)]),
-    ])
-    idx = lambda r, c, b=False: (n if b else 0) + r * w + c
-    active = mask[:-1, :-1] & mask[:-1, 1:] & mask[1:, :-1] & mask[1:, 1:]
+    if canvas_size > 1024:
+        square = square.resize((1024, 1024), Image.Resampling.LANCZOS)
 
-    faces = []
-    for r in range(h - 1):
-        for c in range(w - 1):
-            if not active[r, c]:
-                continue
-            t00, t01, t10, t11 = idx(r, c), idx(r, c + 1), idx(r + 1, c), idx(r + 1, c + 1)
-            b00, b01, b10, b11 = idx(r, c, 1), idx(r, c + 1, 1), idx(r + 1, c, 1), idx(r + 1, c + 1, 1)
-            faces += [[t00, t10, t01], [t01, t10, t11], [b00, b01, b10], [b01, b11, b10]]
-            if r == 0 or not active[r - 1, c]: faces += [[t00, t01, b00], [t01, b01, b00]]
-            if r == h - 2 or not active[r + 1, c]: faces += [[t10, b10, t11], [t11, b10, b11]]
-            if c == 0 or not active[r, c - 1]: faces += [[t00, b00, t10], [t10, b00, b10]]
-            if c == w - 2 or not active[r, c + 1]: faces += [[t01, t11, b01], [t11, b11, b01]]
+    rgb = square.convert("RGB")
+    if enhance:
+        rgb = ImageOps.autocontrast(rgb, cutoff=1)
+    if sharpen:
+        rgb = rgb.filter(ImageFilter.UnsharpMask(radius=1.2, percent=110, threshold=3))
 
-    mesh = trimesh.Trimesh(vertices=verts, faces=np.array(faces, dtype=np.int64), process=True)
+    tmp = tempfile.NamedTemporaryFile(suffix=".png", delete=False)
+    rgb.save(tmp.name)
+    tmp.close()
+    return rgb, tmp.name
+
+
+def extract_mesh_path(result) -> str | None:
+    """Najde cestu k 3D souboru v odpovědi Gradio serveru."""
+    if isinstance(result, str) and result.lower().endswith((".obj", ".glb", ".gltf", ".stl", ".ply")):
+        return result
+    if isinstance(result, dict):
+        for val in result.values():
+            found = extract_mesh_path(val)
+            if found:
+                return found
+    if isinstance(result, (list, tuple)):
+        for item in result:
+            found = extract_mesh_path(item)
+            if found:
+                return found
+    return None
+
+
+def postprocess_mesh(mesh: trimesh.Trimesh, target_size_mm: float = 80.0, center_on_bed: bool = True) -> trimesh.Trimesh:
+    """Opraví síť, srovná velikost v mm a položí model na podložku (Z = 0)."""
+    mesh = mesh.copy()
+    mesh.remove_degenerate_faces()
+    mesh.remove_duplicate_faces()
     mesh.remove_unreferenced_vertices()
+
+    # Otočení z Y-up (AI) na Z-up (3D tisk)
+    mesh.apply_transform(trimesh.transformations.rotation_matrix(np.radians(90), [1, 0, 0]))
+
+    # Škálování na požadovanou velikost (nejdelší osa = target_size_mm)
+    extents = mesh.extents
+    max_dim = float(np.max(extents))
+    if max_dim > 1e-5:
+        scale = target_size_mm / max_dim
+        mesh.apply_scale(scale)
+
+    if center_on_bed:
+        bounds = mesh.bounds
+        center_xy = (bounds[0][:2] + bounds[1][:2]) / 2.0
+        min_z = bounds[0][2]
+        mesh.apply_translation([-center_xy[0], -center_xy[1], -min_z])
+
     return mesh
 
 
-def render_3d(mesh: trimesh.Trimesh) -> go.Figure:
+# ---------------------------------------------------------
+# 3. VOLÁNÍ BEZPLATNÝCH AI SERVERŮ (INSTANTMESH / TRIPOSR)
+# ---------------------------------------------------------
+def call_instantmesh(img_path: str, remove_bg: bool = True, steps: int = 75) -> trimesh.Trimesh:
+    from gradio_client import Client, handle_file
+
+    client = Client("TencentARC/InstantMesh")
+    client.predict(handle_file(img_path), remove_bg, api_name="/preprocess")
+    client.predict(handle_file(img_path), steps, 42, api_name="/generate_mvs")
+    result = client.predict(api_name="/make3d")
+
+    model_path = extract_mesh_path(result)
+    if not model_path:
+        raise ValueError("InstantMesh nevrátil platný 3D soubor.")
+    return trimesh.load(model_path, force="mesh")
+
+
+def call_triposr(img_path: str, remove_bg: bool = True, fg_ratio: float = 0.85) -> trimesh.Trimesh:
+    from gradio_client import Client, handle_file
+
+    client = Client("stabilityai/TripoSR")
+    result = client.predict(handle_file(img_path), remove_bg, fg_ratio, api_name="/generate")
+
+    model_path = extract_mesh_path(result)
+    if not model_path:
+        raise ValueError("TripoSR nevrátil platný 3D soubor.")
+    return trimesh.load(model_path, force="mesh")
+
+
+def render_3d(mesh: trimesh.Trimesh, view_style: str = "Limetkový neon") -> go.Figure:
     v, f = mesh.vertices, mesh.faces
-    fig = go.Figure(
-        data=[
-            go.Mesh3d(
-                x=v[:, 0], y=v[:, 1], z=v[:, 2],
-                i=f[:, 0], j=f[:, 1], k=f[:, 2],
-                color="#c6f34b",
-                opacity=0.98,
-                lighting=dict(ambient=0.45, diffuse=0.88, roughness=0.3, specular=0.45),
+
+    color_map = {
+        "Limetkový neon": "#c6f34b",
+        "Hlína (Clay)": "#cbd5e1",
+        "Tyrkysový kov": "#2dd4bf",
+    }
+    is_wire = view_style == "Drátěný (Wireframe)"
+
+    data = [
+        go.Mesh3d(
+            x=v[:, 0], y=v[:, 1], z=v[:, 2],
+            i=f[:, 0], j=f[:, 1], k=f[:, 2],
+            color=color_map.get(view_style, "#c6f34b"),
+            opacity=0.25 if is_wire else 0.98,
+            flatshading=False,
+            lighting=dict(ambient=0.45, diffuse=0.88, roughness=0.28, specular=0.45),
+        )
+    ]
+
+    if is_wire:
+        # Jednoduchý náhled hran pro wireframe
+        step = max(1, len(f) // 1800)
+        sub_f = f[::step]
+        xe, ye, ze = [], [], []
+        for tri in sub_f:
+            pts = v[tri]
+            xe.extend([pts[0, 0], pts[1, 0], pts[2, 0], pts[0, 0], None])
+            ye.extend([pts[0, 1], pts[1, 1], pts[2, 1], pts[0, 1], None])
+            ze.extend([pts[0, 2], pts[1, 2], pts[2, 2], pts[0, 2], None])
+        data.append(
+            go.Scatter3d(
+                x=xe, y=ye, z=ze, mode="lines",
+                line=dict(color="#c6f34b", width=1),
+                hoverinfo="none",
             )
-        ]
-    )
+        )
+
+    fig = go.Figure(data=data)
     fig.update_layout(
         scene=dict(
             aspectmode="data",
@@ -195,176 +279,115 @@ def render_3d(mesh: trimesh.Trimesh) -> go.Figure:
         ),
         paper_bgcolor="rgba(0,0,0,0)",
         margin=dict(l=0, r=0, t=0, b=0),
-        height=480,
+        height=490,
+        showlegend=False,
     )
     return fig
 
 
-def combine_multiview_images(images: list[Image.Image]) -> Image.Image:
-    """Spojí více pohledů do jedné referenční koláže pro přehled."""
-    size = 512
-    cols = len(images)
-    canvas = Image.new("RGB", (size * cols, size), (10, 15, 13))
-    for i, im in enumerate(images):
-        im_copy = im.convert("RGB").copy()
-        im_copy.thumbnail((size, size), Image.Resampling.LANCZOS)
-        x_off = i * size + (size - im_copy.width) // 2
-        y_off = (size - im_copy.height) // 2
-        canvas.paste(im_copy, (x_off, y_off))
-    return canvas
-
-
-def run_ai_3d(front_bytes: bytes, remove_bg: bool = True, fg_ratio: float = 0.85) -> trimesh.Trimesh:
-    """Odešle hlavní fotku na veřejný AI server stabilityai/TripoSR."""
-    from gradio_client import Client, handle_file
-
-    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
-        tmp.write(front_bytes)
-        tmp_path = tmp.name
-
-    try:
-        client = Client("stabilityai/TripoSR")
-        result = client.predict(
-            handle_file(tmp_path),
-            remove_bg,
-            fg_ratio,
-            api_name="/generate",
-        )
-    finally:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
-
-    model_path = None
-    if isinstance(result, (list, tuple)):
-        for item in result:
-            if isinstance(item, str) and item.lower().endswith((".obj", ".glb", ".stl", ".ply")):
-                model_path = item
-                break
-    elif isinstance(result, str):
-        model_path = result
-
-    if not model_path:
-        raise ValueError("AI server nevrátil žádný 3D soubor.")
-
-    return trimesh.load(model_path, force="mesh")
-
-
 # ---------------------------------------------------------
-# 3. HLAVNÍ OBRAZOVKA (MESHY AI MULTI-VIEW)
+# 4. HLAVIČKA A VÝBĚR REŽIMU
 # ---------------------------------------------------------
-st.markdown('<div class="meshy-title">Co vytvoříte ve 3D?</div>', unsafe_allow_html=True)
+st.markdown('<div class="hero-title">Co vytvoříte ve <span>3D</span>?</div>', unsafe_allow_html=True)
 st.markdown(
-    '<div class="meshy-sub">Nahraj až 4 pohledy na objekt (přední je povinný) a vygeneruj plnohodnotný 3D model.</div>',
+    '<div class="hero-sub">Profi bezplatné AI 3D studio • automatické přepínání serverů • export STL / OBJ / GLB</div>',
     unsafe_allow_html=True,
 )
 
-mode = st.radio(
+engine = st.radio(
     "",
-    ["🤖 AI 3D objekt (TripoSR — jako Meshy)", "⚡ Rychlý reliéf (záloha bez serveru)"],
+    [
+        "🤖 Auto (InstantMesh → záloha TripoSR)",
+        "🔥 Jen InstantMesh (nejdetailnější)",
+        "⚡ Jen TripoSR (nejrychlejší)",
+    ],
     horizontal=True,
     label_visibility="collapsed",
 )
 
-# 4 sloty pro Multi-View fotky
-v1, v2, v3, v4 = st.columns(4, gap="small")
-with v1:
-    st.markdown('<div class="slot-label">📸 Zepředu (hlavní)</div>', unsafe_allow_html=True)
-    img_front = st.file_uploader("Přední", type=["jpg", "jpeg", "png"], key="front", label_visibility="collapsed")
-with v2:
-    st.markdown('<div class="slot-label">🔄 Zezadu (volitelné)</div>', unsafe_allow_html=True)
-    img_back = st.file_uploader("Zadní", type=["jpg", "jpeg", "png"], key="back", label_visibility="collapsed")
-with v3:
-    st.markdown('<div class="slot-label">⬅️ Zleva (volitelné)</div>', unsafe_allow_html=True)
-    img_left = st.file_uploader("Levý", type=["jpg", "jpeg", "png"], key="left", label_visibility="collapsed")
-with v4:
-    st.markdown('<div class="slot-label">➡️ Zprava (volitelné)</div>', unsafe_allow_html=True)
-    img_right = st.file_uploader("Pravý", type=["jpg", "jpeg", "png"], key="right", label_visibility="collapsed")
+left_col, right_col = st.columns([1, 1.35], gap="large")
 
-st.write("")
-
-# Spodní lišta ve stylu Meshy AI
-c_opt1, c_opt2, c_opt3, c_btn = st.columns([1.2, 1.2, 0.8, 1.3], vertical_alignment="center")
-with c_opt1:
-    fg_ratio = st.slider("Velikost objektu v záběru", 0.5, 0.95, 0.85, 0.05)
-with c_opt2:
-    export_name = st.text_input("Název souboru", value="muj_3d_model", label_visibility="collapsed")
-with c_opt3:
-    with st.popover("⚙️"):
-        remove_bg = st.checkbox("Odstranit pozadí (AI)", value=True)
-        bg_tolerance = st.slider("Citlivost ořezu (pro reliéf)", 10, 100, 38, 2)
-        invert = st.checkbox("Invertovat (pro tmavý reliéf)", value=True)
-        width_mm = st.slider("Šířka reliéfu (mm)", 40, 160, 80, 5)
-with c_btn:
-    generate = st.button("Generovat →")
-
-# ---------------------------------------------------------
-# 4. NÁHLED A GENEROVÁNÍ
-# ---------------------------------------------------------
-uploaded_list = [f for f in [img_front, img_back, img_left, img_right] if f is not None]
-
-if uploaded_list:
-    st.markdown("---")
-    pil_images = [Image.open(io.BytesIO(f.getvalue())) for f in uploaded_list]
-    st.image(
-        combine_multiview_images(pil_images),
-        caption=f"Nahrané pohledy ({len(uploaded_list)} / 4)",
-        use_container_width=True,
+with left_col:
+    st.markdown('<div class="studio-card">', unsafe_allow_html=True)
+    uploaded = st.file_uploader(
+        "Nahraj fotku objektu (JPG / PNG)",
+        type=["jpg", "jpeg", "png"],
     )
 
-    if generate:
-        if img_front is None:
-            st.warning("Nahraj prosím alespoň hlavní fotku **Zepředu**.")
-        else:
-            front_bytes = img_front.getvalue()
-            if mode.startswith("🤖"):
-                try:
-                    with st.spinner("AI odstraní pozadí a vymodeluje 3D objekt ze všech stran (30–60 s)..."):
-                        mesh = run_ai_3d(front_bytes, remove_bg=remove_bg, fg_ratio=float(fg_ratio))
-                        stl_buf = io.BytesIO()
-                        mesh.export(stl_buf, file_type="stl")
-                        obj_buf = io.BytesIO()
-                        mesh.export(obj_buf, file_type="obj")
+    if uploaded is not None:
+        st.image(uploaded.getvalue(), caption="Nahraný obrázek", use_container_width=True)
 
-                    st.success(f"Hotovo! Model má {len(mesh.faces):,} trojúhelníků.")
-                    st.plotly_chart(render_3d(mesh), use_container_width=True)
+    c1, c2 = st.columns(2)
+    with c1:
+        target_mm = st.slider("Velikost modelu (mm)", 30, 200, 80, 5)
+    with c2:
+        fg_ratio = st.slider("Vyplnění záběru", 0.55, 0.95, 0.85, 0.05)
 
-                    d1, d2 = st.columns(2)
-                    with d1:
-                        st.download_button(
-                            "⬇️ Stáhnout STL",
-                            stl_buf.getvalue(),
-                            f"{export_name}.stl",
-                            "application/octet-stream",
-                        )
-                    with d2:
-                        st.download_button(
-                            "⬇️ Stáhnout OBJ",
-                            obj_buf.getvalue(),
-                            f"{export_name}.obj",
-                            "text/plain",
-                        )
-                except Exception as e:
-                    st.error(
-                        f"Veřejný AI server TripoSR je teď přetížený nebo nedostupný: {e}\n\n"
-                        "Zkus to za chvíli znovu, nebo přepni nahoře na **Rychlý reliéf**."
-                    )
+    with st.expander("⚙️ Pokročilé nastavení AI"):
+        remove_bg = st.checkbox("AI ořez pozadí (doporučeno)", value=True)
+        enhance = st.checkbox("Automatický kontrast", value=True)
+        sharpen = st.checkbox("Jemné doostření hran", value=True)
+        mvs_steps = st.slider("Kroky generování (InstantMesh)", 30, 75, 50, 5)
+        export_name = st.text_input("Název souboru", value="muj_3d_model")
+
+    generate = st.button("Generovat 3D model →", disabled=(uploaded is None))
+    st.markdown('</div>', unsafe_allow_html=True)
+
+with right_col:
+    st.markdown('<div class="studio-card">', unsafe_allow_html=True)
+    view_style = st.selectbox(
+        "Styl 3D náhledu",
+        ["Limetkový neon", "Hlína (Clay)", "Tyrkysový kov", "Drátěný (Wireframe)"],
+        label_visibility="collapsed",
+    )
+
+    if generate and uploaded is not None:
+        raw = uploaded.getvalue()
+        _, img_path = prepare_image_for_ai(raw, enhance=enhance, sharpen=sharpen)
+        mesh = None
+        used_engine = ""
+
+        try:
+            if engine.startswith("🤖"):
+                with st.spinner("1/2 Zkouším detailní server InstantMesh (30–90 s)..."):
+                    try:
+                        mesh = call_instantmesh(img_path, remove_bg=remove_bg, steps=int(mvs_steps))
+                        used_engine = "InstantMesh"
+                    except Exception as e1:
+                        st.warning(f"InstantMesh je teď přetížený ({str(e1)[:80]}...). Přepínám automaticky na TripoSR!")
+                        with st.spinner("2/2 Generuji přes záložní server TripoSR (20–50 s)..."):
+                            mesh = call_triposr(img_path, remove_bg=remove_bg, fg_ratio=float(fg_ratio))
+                            used_engine = "TripoSR"
+            elif engine.startswith("🔥"):
+                with st.spinner("InstantMesh vytváří více pohledů a modeluje 3D objekt..."):
+                    mesh = call_instantmesh(img_path, remove_bg=remove_bg, steps=int(mvs_steps))
+                    used_engine = "InstantMesh"
             else:
-                with st.spinner("Generuji 3D reliéf z hlavní fotky..."):
-                    mesh = build_relief_fallback(
-                        front_bytes,
-                        res=130,
-                        width_mm=float(width_mm),
-                        invert=invert,
-                        bg_tolerance=int(bg_tolerance),
-                    )
-                    stl_buf = io.BytesIO()
-                    mesh.export(stl_buf, file_type="stl")
+                with st.spinner("TripoSR modeluje 3D objekt..."):
+                    mesh = call_triposr(img_path, remove_bg=remove_bg, fg_ratio=float(fg_ratio))
+                    used_engine = "TripoSR"
 
-                st.success(f"Reliéf hotový • {len(mesh.faces):,} trojúhelníků.")
-                st.plotly_chart(render_3d(mesh), use_container_width=True)
-                st.download_button(
-                    "⬇️ Stáhnout STL",
-                    stl_buf.getvalue(),
-                    f"{export_name}.stl",
-                    "application/octet-stream",
-                )
+            if mesh is not None:
+                mesh = postprocess_mesh(mesh, target_size_mm=float(target_mm), center_on_bed=True)
+                st.session_state["last_mesh"] = mesh
+                st.session_state["last_engine"] = used_engine
+                st.session_state["last_name"] = export_name
+        except Exception as e:
+            st.error(
+                f"Oba bezplatné AI servery jsou teď bohužel přetížené nebo nedostupné: {e}\n\n"
+                "Zkus to prosím za pár minut znovu."
+            )
+        finally:
+            if os.path.exists(img_path):
+                os.remove(img_path)
+
+    if "last_mesh" in st.session_state:
+        m = st.session_state["last_mesh"]
+        ext = m.extents
+        st.markdown(
+            f'<span class="stat-pill">✅ {st.session_state.get("last_engine", "AI")}</span>'
+            f'<span class="stat-pill">📐 {ext[0]:.1f} × {ext[1]:.1f} × {ext[2]:.1f} mm</span>'
+            f'<span class="stat-pill">🔺 {len(m.faces):,} trojúhelníků</span>',
+            unsafe_allow_html=True,
+        )
+        st.plotly_chart(render_3d(m, view
