@@ -1,6 +1,6 @@
 streamlit
-pillow
-numpy
 trimesh
+numpy
+pillow
 plotly
-gradio_client
+requests
