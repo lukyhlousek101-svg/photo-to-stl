@@ -5,3 +5,4 @@ pillow
 plotly
 requests
 streamlit-cropper
+opencv-python-headless
