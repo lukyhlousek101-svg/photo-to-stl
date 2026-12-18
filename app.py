@@ -175,4 +175,133 @@ def build_mv(f_raw, b_raw=None, l_raw=None, r_raw=None, res=240, w_mm=80.0, h_mm
         rr, cc = ri[cond], ci[cond]
         if len(rr) == 0: return np.empty((0, 3), dtype=np.int64)
         bs = rr*w+cc
-        return np.vstack(
+        return np.vstack([np.column_stack([bs+a,bs+b,bs+c_]), np.column_stack([bs+b,bs+d,bs+c_])])
+    walls = [wl(act & ~pa[:-2,1:-1],0,1,n,n+1), wl(act & ~pa[2:,1:-1],w,w+n,w+1,w+n+1), wl(act & ~pa[1:-1,:-2],0,n,w,w+n), wl(act & ~pa[1:-1,2:],1,w+1,n+1,w+n+1)]
+    mesh = postprocess_mesh(trimesh.Trimesh(vertices=verts, faces=np.vstack([ft, fb]+walls), process=True), w_mm, False)
+    prv = np.asarray(f_img.resize((w, h), Image.Resampling.LANCZOS)).copy()
+    prv[:, :, 3] = np.where(mask, 255, 25)
+    return mesh, Image.fromarray(prv)
+
+def meshy_gen(key, raw, topo="triangle"):
+    hd = {"Authorization": f"Bearer {key.strip()}"}
+    r = requests.post("https://api.meshy.ai/openapi/v1/image-to-3d", headers=hd, json={"image_url": f"data:image/png;base64,{base64.b64encode(raw).decode()}", "enable_pbr": False, "should_remesh": True, "topology": topo}, timeout=30)
+    if r.status_code not in (200, 202): raise RuntimeError(f"Meshy API chyba ({r.status_code}): {r.text}")
+    tid = r.json().get("result")
+    p = st.progress(0, text="Odesláno na Meshy AI...")
+    for _ in range(120):
+        time.sleep(3)
+        sr = requests.get(f"https://api.meshy.ai/openapi/v1/image-to-3d/{tid}", headers=hd, timeout=20)
+        if sr.status_code != 200: continue
+        inf = sr.json()
+        stt, pct = inf.get("status", ""), int(inf.get("progress", 0))
+        p.progress(min(100, pct), text=f"Meshy AI: {stt} ({pct}%)")
+        if stt == "SUCCEEDED":
+            glb = requests.get(inf["model_urls"]["glb"], timeout=60).content
+            p.empty(); return trimesh.load(io.BytesIO(glb), file_type="glb", force="mesh")
+        if stt in ("FAILED", "CANCELED"): raise RuntimeError(f"Selhalo: {stt}")
+    raise TimeoutError("Časový limit vypršel.")
+
+def render_3d(mesh, style="Limetkový neon"):
+    v, f = mesh.vertices, mesh.faces
+    cmap = {"Limetkový neon": "#c6f34b", "Hlína (Clay)": "#cbd5e1", "Tyrkysový kov": "#2dd4bf"}
+    wire = style == "Drátěný (Wireframe)"
+    data = [go.Mesh3d(x=v[:,0], y=v[:,1], z=v[:,2], i=f[:,0], j=f[:,1], k=f[:,2], color=cmap.get(style,"#c6f34b"), opacity=0.22 if wire else 0.98, lighting=dict(ambient=0.45, diffuse=0.88, roughness=0.28, specular=0.45))]
+    if wire:
+        xe, ye, ze = [], [], []
+        for tri in f[::max(1, len(f)//2500)]:
+            p = v[tri]; xe += [p[0,0],p[1,0],p[2,0],p[0,0],None]; ye += [p[0,1],p[1,1],p[2,1],p[0,1],None]; ze += [p[0,2],p[1,2],p[2,2],p[0,2],None]
+        data.append(go.Scatter3d(x=xe, y=ye, z=ze, mode="lines", line=dict(color="#c6f34b", width=1), hoverinfo="none"))
+    fig = go.Figure(data=data)
+    fig.update_layout(scene=dict(aspectmode="data", xaxis=dict(visible=False), yaxis=dict(visible=False), zaxis=dict(visible=False), bgcolor="rgba(0,0,0,0)"), paper_bgcolor="rgba(0,0,0,0)", margin=dict(l=0,r=0,t=0,b=0), height=520, showlegend=False)
+    return fig
+
+st.markdown('<div class="hero-title">Co vytvoříte ve <span>3D</span>?</div>', unsafe_allow_html=True)
+st.markdown('<div class="hero-sub">Multi-View (až 4 pohledy) • opravené zalepení děr • STL / OBJ / GLB</div>', unsafe_allow_html=True)
+mode = st.radio("", ["💎 Lokální HD 3D (Multi-View, zdarma)", "🤖 Meshy AI API (vyžaduje platný klíč)"], horizontal=True, label_visibility="collapsed")
+left_col, right_col = st.columns([1.08, 1.32], gap="large")
+
+with left_col:
+    st.markdown('<div class="studio-card">', unsafe_allow_html=True)
+    api_key = st.text_input("🔑 Meshy AI API klíč (msy_...)", type="password", placeholder="msy_...") if mode.startswith("🤖") else ""
+    st.markdown("**Nahraj 1–4 pohledy na objekt** *(hlavní je přední)*")
+    m1, m2 = st.columns(2, gap="small")
+    with m1: st.markdown('<div class="slot-label">📸 Zepředu (hlavní)</div>', unsafe_allow_html=True); img_f = st.file_uploader("F", type=["jpg","jpeg","png"], key="f", label_visibility="collapsed")
+    with m2: st.markdown('<div class="slot-label">🔄 Zezadu (volitelné)</div>', unsafe_allow_html=True); img_b = st.file_uploader("B", type=["jpg","jpeg","png"], key="b", label_visibility="collapsed")
+    m3, m4 = st.columns(2, gap="small")
+    with m3: st.markdown('<div class="slot-label">⬅️ Zleva (volitelné)</div>', unsafe_allow_html=True); img_l = st.file_uploader("L", type=["jpg","jpeg","png"], key="l", label_visibility="collapsed")
+    with m4: st.markdown('<div class="slot-label">➡️ Zprava (volitelné)</div>', unsafe_allow_html=True); img_r = st.file_uploader("R", type=["jpg","jpeg","png"], key="r", label_visibility="collapsed")
+
+    scope = st.radio("Co chceš vygenerovat?", ["✂️ Jen objekt (ořez)", "🖼️ Celá fotka"], horizontal=True)
+    f_bytes, crop_m, tol, largest, fill = (img_f.getvalue() if img_f else None), "🤖 Auto", 38, True, True
+    if img_f and scope.startswith("✂️"):
+        crop_m = st.radio("Jak oříznout?", ["🤖 Automatický ořez", "📐 Ruční ořez (rámeček)"], horizontal=True)
+        if crop_m.startswith("📐"):
+            r1, r2 = st.columns(2)
+            with r1: cl = st.slider("Zleva (%)", 0, 45, 20); ct = st.slider("Shora (%)", 0, 45, 20)
+            with r2: cr = st.slider("Zprava (%)", 0, 45, 20); cb = st.slider("Zdola (%)", 0, 45, 20)
+            f_bytes, bp = crop_bytes(img_f.getvalue(), cl, cr, ct, cb)
+            st.image(bp, caption="Zelený rámeček = hlavní pohled", use_container_width=True)
+        else:
+            tol = st.slider("Citlivost ořezu pozadí", 10, 110, 38, 2)
+            fc1, fc2 = st.columns(2)
+            with fc1: largest = st.checkbox("Jen největší objekt", value=True)
+            with fc2: fill = st.checkbox("Zalepit díry uvnitř", value=True)
+
+    c1, c2 = st.columns(2)
+    with c1: t_mm = st.slider("Velikost modelu (mm)", 30, 200, 80, 5)
+    with c2:
+        if mode.startswith("🤖"): topo = st.selectbox("Síť", ["triangle", "quad"])
+        else: res = st.selectbox("Rozlišení (po ořezu)", [180, 240, 320, 400], index=1, format_func=lambda x: f"{x} px (HD)")
+
+    if not mode.startswith("🤖"):
+        dbl = st.checkbox("🪙 Oboustranný 3D model (plný objem)", value=True)
+        with st.expander("⚙️ Pokročilé nastavení"):
+            h_mm = st.slider("Hloubka / tloušťka (mm)", 4.0, 30.0, 14.0, 0.5)
+            base_mm = st.slider("Základna (mm)", 0.5, 6.0, 2.0, 0.5)
+            gamma = st.slider("Gamma", 0.4, 1.5, 0.78, 0.05)
+            smooth = st.slider("Vyhlazení", 0.0, 2.5, 0.7, 0.1)
+            sharp = st.slider("Doostření detailů", 0, 250, 120, 10)
+            bevel = st.checkbox("Zkosené hrany (Bevel)", value=True)
+            inv = st.checkbox("Invertovat (tmavý objekt)", value=True)
+
+    name = st.text_input("Název souboru", value="muj_3d_model")
+    gen = st.button("Generovat 3D model →", disabled=(img_f is None))
+    st.markdown("</div>", unsafe_allow_html=True)
+
+with right_col:
+    st.markdown('<div class="studio-card">', unsafe_allow_html=True)
+    vstyle = st.selectbox("Styl", ["Limetkový neon", "Hlína (Clay)", "Tyrkysový kov", "Drátěný (Wireframe)"], label_visibility="collapsed")
+    if gen and f_bytes:
+        vc = sum(x is not None for x in [img_f, img_b, img_l, img_r])
+        if mode.startswith("🤖") and api_key.strip():
+            try:
+                mesh = postprocess_mesh(meshy_gen(api_key, f_bytes, topo), float(t_mm), True)
+                st.session_state.update({"m": mesh, "n": name, "e": "Meshy AI", "mk": None})
+            except Exception as ex: st.error(f"Meshy AI selhalo: {ex}")
+        else:
+            with st.spinner(f"Generuji Multi-View 3D model ({vc}/4 pohledů)..."):
+                mesh, mk = build_mv(
+                    f_bytes, img_b.getvalue() if img_b else None, img_l.getvalue() if img_l else None, img_r.getvalue() if img_r else None,
+                    int(res) if not mode.startswith("🤖") else 240, float(t_mm), float(h_mm) if not mode.startswith("🤖") else 14.0,
+                    float(base_mm) if not mode.startswith("🤖") else 2.0, inv if not mode.startswith("🤖") else True, scope.startswith("✂️"),
+                    int(tol), float(gamma) if not mode.startswith("🤖") else 0.78, float(smooth) if not mode.startswith("🤖") else 0.7,
+                    int(sharp) if not mode.startswith("🤖") else 120, bevel if not mode.startswith("🤖") else True, dbl if not mode.startswith("🤖") else True,
+                    largest, fill,
+                )
+                st.session_state.update({"m": mesh, "n": name, "e": f"Lokální HD ({vc}/4)", "mk": mk})
+    if "m" in st.session_state:
+        m = st.session_state["m"]; e = m.extents
+        st.markdown(f'<span class="stat-pill">✅ {st.session_state["e"]}</span><span class="stat-pill">📐 {e[0]:.1f} × {e[1]:.1f} × {e[2]:.1f} mm</span><span class="stat-pill">🔺 {len(m.faces):,} trojúhelníků</span>', unsafe_allow_html=True)
+        st.plotly_chart(render_3d(m, vstyle), use_container_width=True)
+        if st.session_state.get("mk") is not None:
+            with st.expander("Zobrazit náhled ořezu (po zalepení děr)"): st.image(st.session_state["mk"], use_container_width=True)
+        sb, ob, gb = io.BytesIO(), io.BytesIO(), io.BytesIO()
+        m.export(sb, file_type="stl"); m.export(ob, file_type="obj"); m.export(gb, file_type="glb")
+        fn = st.session_state.get("n", "muj_3d_model")
+        d1, d2, d3 = st.columns(3)
+        with d1: st.download_button("⬇️ .STL", sb.getvalue(), f"{fn}.stl", "application/octet-stream")
+        with d2: st.download_button("⬇️ .OBJ", ob.getvalue(), f"{fn}.obj", "text/plain")
+        with d3: st.download_button("⬇️ .GLB", gb.getvalue(), f"{fn}.glb", "model/gltf-binary")
+    else:
+        st.markdown('<div style="text-align:center;color:#94a3b8;padding:140px 20px;"><div style="font-size:3rem;margin-bottom:12px;">🧊</div>Nahraj vlevo <b>Zepředu</b> (a případně další pohledy) a klikni na <b>Generovat 3D model →</b>.</div>', unsafe_allow_html=True)
+    st.markdown("</div>", unsafe_allow_html=True)
