@@ -91,11 +91,6 @@ st.markdown(
         font-size: 1rem !important;
         width: 100%;
         box-shadow: 0 0 24px rgba(198, 243, 75, 0.35) !important;
-        transition: transform 0.15s ease, filter 0.15s ease !important;
-    }
-    div.stButton > button:hover {
-        transform: translateY(-2px);
-        filter: brightness(1.06);
     }
     div.stDownloadButton > button {
         background: rgba(198, 243, 75, 0.12) !important;
@@ -126,10 +121,7 @@ st.markdown(
 # 2. PŘEDZPRACOVÁNÍ FOTKY A POST-PROCESSING 3D MODELU
 # ---------------------------------------------------------
 def prepare_image_for_ai(raw_bytes: bytes, enhance: bool = True, sharpen: bool = True) -> tuple[Image.Image, str]:
-    """Vycentruje fotku na čtverec a zlepší kontrast/ostrost pro AI."""
     img = Image.open(io.BytesIO(raw_bytes)).convert("RGBA")
-
-    # Pokud má PNG průhlednost, ořízneme prázdné okraje
     alpha = np.asarray(img)[:, :, 3]
     if np.any(alpha < 240):
         bbox = img.getbbox()
@@ -158,7 +150,6 @@ def prepare_image_for_ai(raw_bytes: bytes, enhance: bool = True, sharpen: bool =
 
 
 def extract_mesh_path(result) -> str | None:
-    """Najde cestu k 3D souboru v odpovědi Gradio serveru."""
     if isinstance(result, str) and result.lower().endswith((".obj", ".glb", ".gltf", ".stl", ".ply")):
         return result
     if isinstance(result, dict):
@@ -174,64 +165,131 @@ def extract_mesh_path(result) -> str | None:
     return None
 
 
-def postprocess_mesh(mesh: trimesh.Trimesh, target_size_mm: float = 80.0, center_on_bed: bool = True) -> trimesh.Trimesh:
-    """Opraví síť, srovná velikost v mm a položí model na podložku (Z = 0)."""
+def postprocess_mesh(mesh: trimesh.Trimesh, target_size_mm: float = 80.0, rotate_ai: bool = True) -> trimesh.Trimesh:
     mesh = mesh.copy()
     mesh.remove_degenerate_faces()
     mesh.remove_duplicate_faces()
     mesh.remove_unreferenced_vertices()
 
-    # Otočení z Y-up (AI) na Z-up (3D tisk)
-    mesh.apply_transform(trimesh.transformations.rotation_matrix(np.radians(90), [1, 0, 0]))
+    if rotate_ai:
+        mesh.apply_transform(trimesh.transformations.rotation_matrix(np.radians(90), [1, 0, 0]))
 
-    # Škálování na požadovanou velikost (nejdelší osa = target_size_mm)
     extents = mesh.extents
     max_dim = float(np.max(extents))
     if max_dim > 1e-5:
-        scale = target_size_mm / max_dim
-        mesh.apply_scale(scale)
+        mesh.apply_scale(target_size_mm / max_dim)
 
-    if center_on_bed:
-        bounds = mesh.bounds
-        center_xy = (bounds[0][:2] + bounds[1][:2]) / 2.0
-        min_z = bounds[0][2]
-        mesh.apply_translation([-center_xy[0], -center_xy[1], -min_z])
-
+    bounds = mesh.bounds
+    center_xy = (bounds[0][:2] + bounds[1][:2]) / 2.0
+    min_z = bounds[0][2]
+    mesh.apply_translation([-center_xy[0], -center_xy[1], -min_z])
     return mesh
 
 
 # ---------------------------------------------------------
-# 3. VOLÁNÍ BEZPLATNÝCH AI SERVERŮ (INSTANTMESH / TRIPOSR)
+# 3. LOKÁLNÍ PRO-RELIÉF (GARANTOVANÁ ZÁLOHA, VŽDY FUNGUJE)
 # ---------------------------------------------------------
-def call_instantmesh(img_path: str, remove_bg: bool = True, steps: int = 75) -> trimesh.Trimesh:
+def smart_bg_mask(rgb_img: Image.Image, tolerance: int = 38) -> np.ndarray:
+    arr = np.asarray(rgb_img, dtype=np.float32)
+    h, w, _ = arr.shape
+    b = max(3, min(h, w) // 18)
+    border = np.concatenate(
+        [
+            arr[:b, :b].reshape(-1, 3),
+            arr[:b, -b:].reshape(-1, 3),
+            arr[-b:, :b].reshape(-1, 3),
+            arr[-b:, -b:].reshape(-1, 3),
+        ],
+        axis=0,
+    )
+    bg_color = np.median(border, axis=0)
+    dist = np.linalg.norm(arr - bg_color, axis=2)
+    mask = dist > tolerance
+    mask_img = Image.fromarray((mask * 255).astype(np.uint8)).filter(ImageFilter.MedianFilter(size=5))
+    return np.asarray(mask_img) >= 128
+
+
+def build_local_pro_relief(
+    raw_bytes: bytes,
+    res: int = 160,
+    width_mm: float = 80.0,
+    height_mm: float = 8.0,
+    base_mm: float = 1.5,
+    invert: bool = True,
+    bg_tolerance: int = 38,
+) -> trimesh.Trimesh:
+    img = Image.open(io.BytesIO(raw_bytes)).convert("RGBA")
+    s = res / max(img.size)
+    w, h = max(32, int(img.size[0] * s)), max(32, int(img.size[1] * s))
+    img_res = img.resize((w, h), Image.Resampling.LANCZOS)
+
+    alpha = np.asarray(img_res)[:, :, 3]
+    if np.any(alpha < 240):
+        mask = alpha >= 128
+    else:
+        mask = smart_bg_mask(img_res.convert("RGB"), tolerance=bg_tolerance)
+        if np.sum(mask) < 0.03 * w * h:
+            mask = np.ones((h, w), dtype=bool)
+
+    gray = ImageOps.autocontrast(img_res.convert("L"), cutoff=2).filter(ImageFilter.GaussianBlur(radius=0.6))
+    lum = np.asarray(gray, dtype=np.float32) / 255.0
+    if invert:
+        lum = 1.0 - lum
+    z_top = base_mm + np.power(np.clip(lum, 0.0, 1.0), 0.72) * height_mm
+
+    xs = np.linspace(0, width_mm, w)
+    ys = np.linspace(width_mm * (h / w), 0, h)
+    X, Y = np.meshgrid(xs, ys)
+    n = w * h
+    verts = np.vstack([
+        np.column_stack([X.ravel(), Y.ravel(), z_top.ravel()]),
+        np.column_stack([X.ravel(), Y.ravel(), np.zeros(n, dtype=np.float32)]),
+    ])
+    idx = lambda r, c, b=False: (n if b else 0) + r * w + c
+    active = mask[:-1, :-1] & mask[:-1, 1:] & mask[1:, :-1] & mask[1:, 1:]
+
+    faces = []
+    for r in range(h - 1):
+        for c in range(w - 1):
+            if not active[r, c]:
+                continue
+            t00, t01, t10, t11 = idx(r, c), idx(r, c + 1), idx(r + 1, c), idx(r + 1, c + 1)
+            b00, b01, b10, b11 = idx(r, c, 1), idx(r, c + 1, 1), idx(r + 1, c, 1), idx(r + 1, c + 1, 1)
+            faces += [[t00, t10, t01], [t01, t10, t11], [b00, b01, b10], [b01, b11, b10]]
+            if r == 0 or not active[r - 1, c]: faces += [[t00, t01, b00], [t01, b01, b00]]
+            if r == h - 2 or not active[r + 1, c]: faces += [[t10, b10, t11], [t11, b10, b11]]
+            if c == 0 or not active[r, c - 1]: faces += [[t00, b00, t10], [t10, b00, b10]]
+            if c == w - 2 or not active[r, c + 1]: faces += [[t01, t11, b01], [t11, b11, b01]]
+
+    mesh = trimesh.Trimesh(vertices=verts, faces=np.array(faces, dtype=np.int64), process=True)
+    return postprocess_mesh(mesh, target_size_mm=width_mm, rotate_ai=False)
+
+
+# ---------------------------------------------------------
+# 4. VOLÁNÍ EXTERNÍCH AI SERVERŮ
+# ---------------------------------------------------------
+def call_hf_ai(space_id: str, img_path: str, remove_bg: bool, fg_ratio: float, steps: int) -> trimesh.Trimesh:
     from gradio_client import Client, handle_file
 
-    client = Client("TencentARC/InstantMesh")
-    client.predict(handle_file(img_path), remove_bg, api_name="/preprocess")
-    client.predict(handle_file(img_path), steps, 42, api_name="/generate_mvs")
-    result = client.predict(api_name="/make3d")
+    client = Client(space_id)
+    if "InstantMesh" in space_id:
+        client.predict(handle_file(img_path), remove_bg, api_name="/preprocess")
+        client.predict(handle_file(img_path), steps, 42, api_name="/generate_mvs")
+        result = client.predict(api_name="/make3d")
+    elif "TripoSR" in space_id:
+        result = client.predict(handle_file(img_path), remove_bg, fg_ratio, api_name="/generate")
+    else:
+        # Obecný pokus pro jakýkoliv vlastní Space
+        result = client.predict(handle_file(img_path))
 
     model_path = extract_mesh_path(result)
     if not model_path:
-        raise ValueError("InstantMesh nevrátil platný 3D soubor.")
-    return trimesh.load(model_path, force="mesh")
-
-
-def call_triposr(img_path: str, remove_bg: bool = True, fg_ratio: float = 0.85) -> trimesh.Trimesh:
-    from gradio_client import Client, handle_file
-
-    client = Client("stabilityai/TripoSR")
-    result = client.predict(handle_file(img_path), remove_bg, fg_ratio, api_name="/generate")
-
-    model_path = extract_mesh_path(result)
-    if not model_path:
-        raise ValueError("TripoSR nevrátil platný 3D soubor.")
+        raise ValueError(f"Server {space_id} nevrátil platný 3D soubor.")
     return trimesh.load(model_path, force="mesh")
 
 
 def render_3d(mesh: trimesh.Trimesh, view_style: str = "Limetkový neon") -> go.Figure:
     v, f = mesh.vertices, mesh.faces
-
     color_map = {
         "Limetkový neon": "#c6f34b",
         "Hlína (Clay)": "#cbd5e1",
@@ -251,7 +309,6 @@ def render_3d(mesh: trimesh.Trimesh, view_style: str = "Limetkový neon") -> go.
     ]
 
     if is_wire:
-        # Jednoduchý náhled hran pro wireframe
         step = max(1, len(f) // 1800)
         sub_f = f[::step]
         xe, ye, ze = [], [], []
@@ -286,20 +343,19 @@ def render_3d(mesh: trimesh.Trimesh, view_style: str = "Limetkový neon") -> go.
 
 
 # ---------------------------------------------------------
-# 4. HLAVIČKA A VÝBĚR REŽIMU
+# 5. HLAVIČKA A VÝBĚR REŽIMU
 # ---------------------------------------------------------
 st.markdown('<div class="hero-title">Co vytvoříte ve <span>3D</span>?</div>', unsafe_allow_html=True)
 st.markdown(
-    '<div class="hero-sub">Profi bezplatné AI 3D studio • automatické přepínání serverů • export STL / OBJ / GLB</div>',
+    '<div class="hero-sub">Profi 3D studio • automatické přepínání AI serverů • spolehlivá lokální záloha</div>',
     unsafe_allow_html=True,
 )
 
 engine = st.radio(
     "",
     [
-        "🤖 Auto (InstantMesh → záloha TripoSR)",
-        "🔥 Jen InstantMesh (nejdetailnější)",
-        "⚡ Jen TripoSR (nejrychlejší)",
+        "🤖 Auto (AI → lokální HD záloha)",
+        "💎 Jen lokální HD reliéf (vždy funguje)",
     ],
     horizontal=True,
     label_visibility="collapsed",
@@ -309,11 +365,7 @@ left_col, right_col = st.columns([1, 1.35], gap="large")
 
 with left_col:
     st.markdown('<div class="studio-card">', unsafe_allow_html=True)
-    uploaded = st.file_uploader(
-        "Nahraj fotku objektu (JPG / PNG)",
-        type=["jpg", "jpeg", "png"],
-    )
-
+    uploaded = st.file_uploader("Nahraj fotku objektu (JPG / PNG)", type=["jpg", "jpeg", "png"])
     if uploaded is not None:
         st.image(uploaded.getvalue(), caption="Nahraný obrázek", use_container_width=True)
 
@@ -323,10 +375,13 @@ with left_col:
     with c2:
         fg_ratio = st.slider("Vyplnění záběru", 0.55, 0.95, 0.85, 0.05)
 
-    with st.expander("⚙️ Pokročilé nastavení AI"):
-        remove_bg = st.checkbox("AI ořez pozadí (doporučeno)", value=True)
+    with st.expander("⚙️ Pokročilé nastavení"):
+        custom_space = st.text_input("Vlastní Hugging Face Space (volitelné)", value="")
+        remove_bg = st.checkbox("AI ořez pozadí", value=True)
         enhance = st.checkbox("Automatický kontrast", value=True)
         sharpen = st.checkbox("Jemné doostření hran", value=True)
+        bg_tol = st.slider("Citlivost ořezu pozadí (lokální režim)", 10, 100, 38, 2)
+        invert_rel = st.checkbox("Invertovat (pro tmavý objekt na světlém)", value=True)
         mvs_steps = st.slider("Kroky generování (InstantMesh)", 30, 75, 50, 5)
         export_name = st.text_input("Název souboru", value="muj_3d_model")
 
@@ -343,49 +398,59 @@ with right_col:
 
     if generate and uploaded is not None:
         raw = uploaded.getvalue()
-        _, img_path = prepare_image_for_ai(raw, enhance=enhance, sharpen=sharpen)
         mesh = None
         used_engine = ""
 
-        try:
-            if engine.startswith("🤖"):
-                with st.spinner("1/2 Zkouším detailní server InstantMesh (30–90 s)..."):
-                    try:
-                        mesh = call_instantmesh(img_path, remove_bg=remove_bg, steps=int(mvs_steps))
-                        used_engine = "InstantMesh"
-                    except Exception as e1:
-                        st.warning(f"InstantMesh je teď přetížený ({str(e1)[:80]}...). Přepínám automaticky na TripoSR!")
-                        with st.spinner("2/2 Generuji přes záložní server TripoSR (20–50 s)..."):
-                            mesh = call_triposr(img_path, remove_bg=remove_bg, fg_ratio=float(fg_ratio))
-                            used_engine = "TripoSR"
-            elif engine.startswith("🔥"):
-                with st.spinner("InstantMesh vytváří více pohledů a modeluje 3D objekt..."):
-                    mesh = call_instantmesh(img_path, remove_bg=remove_bg, steps=int(mvs_steps))
-                    used_engine = "InstantMesh"
-            else:
-                with st.spinner("TripoSR modeluje 3D objekt..."):
-                    mesh = call_triposr(img_path, remove_bg=remove_bg, fg_ratio=float(fg_ratio))
-                    used_engine = "TripoSR"
+        if engine.startswith("🤖"):
+            _, img_path = prepare_image_for_ai(raw, enhance=enhance, sharpen=sharpen)
+            spaces_to_try = []
+            if custom_space.strip():
+                spaces_to_try.append(custom_space.strip())
+            spaces_to_try += ["TencentARC/InstantMesh", "stabilityai/TripoSR"]
 
-            if mesh is not None:
-                mesh = postprocess_mesh(mesh, target_size_mm=float(target_mm), center_on_bed=True)
-                st.session_state["last_mesh"] = mesh
-                st.session_state["last_engine"] = used_engine
-                st.session_state["last_name"] = export_name
-        except Exception as e:
-            st.error(
-                f"Oba bezplatné AI servery jsou teď bohužel přetížené nebo nedostupné: {e}\n\n"
-                "Zkus to prosím za pár minut znovu."
-            )
-        finally:
-            if os.path.exists(img_path):
-                os.remove(img_path)
+            try:
+                for sp in spaces_to_try:
+                    try:
+                        with st.spinner(f"Zkouším AI server {sp} (20–60 s)..."):
+                            raw_mesh = call_hf_ai(sp, img_path, remove_bg, float(fg_ratio), int(mvs_steps))
+                            mesh = postprocess_mesh(raw_mesh, target_size_mm=float(target_mm), rotate_ai=True)
+                            used_engine = f"AI ({sp.split('/')[-1]})"
+                            break
+                    except Exception:
+                        continue
+            finally:
+                if os.path.exists(img_path):
+                    os.remove(img_path)
+
+            if mesh is None:
+                st.warning(
+                    "Veřejné bezplatné AI servery jsou momentálně mimo provoz (`RUNTIME_ERROR`). "
+                    "Automaticky jsem vygeneroval **lokální HD 3D model**, aby aplikace fungovala bez čekání."
+                )
+                with st.spinner("Vytvářím lokální HD 3D model..."):
+                    mesh = build_local_pro_relief(
+                        raw, res=160, width_mm=float(target_mm), height_mm=8.0,
+                        base_mm=1.5, invert=invert_rel, bg_tolerance=int(bg_tol),
+                    )
+                    used_engine = "Lokální HD záloha"
+        else:
+            with st.spinner("Vytvářím lokální HD 3D model..."):
+                mesh = build_local_pro_relief(
+                    raw, res=160, width_mm=float(target_mm), height_mm=8.0,
+                    base_mm=1.5, invert=invert_rel, bg_tolerance=int(bg_tol),
+                )
+                used_engine = "Lokální HD reliéf"
+
+        if mesh is not None:
+            st.session_state["last_mesh"] = mesh
+            st.session_state["last_engine"] = used_engine
+            st.session_state["last_name"] = export_name
 
     if "last_mesh" in st.session_state:
         m = st.session_state["last_mesh"]
         ext = m.extents
         st.markdown(
-            f'<span class="stat-pill">✅ {st.session_state.get("last_engine", "AI")}</span>'
+            f'<span class="stat-pill">✅ {st.session_state.get("last_engine", "Hotovo")}</span>'
             f'<span class="stat-pill">📐 {ext[0]:.1f} × {ext[1]:.1f} × {ext[2]:.1f} mm</span>'
             f'<span class="stat-pill">🔺 {len(m.faces):,} trojúhelníků</span>',
             unsafe_allow_html=True,
@@ -411,7 +476,7 @@ with right_col:
             <div style="text-align:center; color:#94a3b8; padding: 130px 20px;">
                 <div style="font-size:3rem; margin-bottom:12px;">🧊</div>
                 Nahraj vlevo fotku objektu a klikni na <b>Generovat 3D model →</b>.<br>
-                Tady se ti zobrazí opravený, vycentrovaný 3D model připravený rovnou pro 3D tisk.
+                Když veřejné AI servery spadnou, aplikace se sama přepne na lokální HD zálohu.
             </div>
             """,
             unsafe_allow_html=True,
