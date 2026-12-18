@@ -3,7 +3,7 @@ import io
 import time
 import numpy as np
 import requests
-from PIL import Image, ImageFilter, ImageOps
+from PIL import Image, ImageDraw, ImageFilter, ImageOps
 import streamlit as st
 import trimesh
 import plotly.graph_objects as go
@@ -23,7 +23,7 @@ header[data-testid="stHeader"] { background: transparent; }
 .hero-title { text-align: center; font-size: 2.7rem; font-weight: 800; color: #fff; margin-bottom: 0.2rem; }
 .hero-title span { background: linear-gradient(90deg, #2dd4bf, #c6f34b); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
 .hero-sub { text-align: center; color: #94a3b8; font-size: 0.96rem; margin-bottom: 1.3rem; }
-div[role="radiogroup"] { display: flex; justify-content: center; gap: 6px; background: rgba(10,22,19,0.9); border: 1px solid rgba(45,212,191,0.25); border-radius: 999px; padding: 5px; width: fit-content; margin: 0 auto 1.3rem auto; }
+div[role="radiogroup"] { display: flex; justify-content: center; gap: 6px; background: rgba(10,22,19,0.9); border: 1px solid rgba(45,212,191,0.25); border-radius: 999px; padding: 5px; width: fit-content; margin: 0 auto 1rem auto; }
 .studio-card { background: rgba(6,15,13,0.85); border: 1px solid rgba(45,212,191,0.2); border-radius: 20px; padding: 18px; margin-bottom: 1rem; box-shadow: 0 12px 32px rgba(0,0,0,0.45); }
 [data-testid="stFileUploader"] { background: #020504; border: 1.5px dashed #2dd4bf; border-radius: 14px; padding: 14px; }
 div.stButton > button { background: #c6f34b !important; color: #050a08 !important; border: none !important; border-radius: 999px !important; padding: 0.72rem 1.8rem !important; font-weight: 800 !important; width: 100%; }
@@ -49,7 +49,35 @@ def postprocess_mesh(mesh: trimesh.Trimesh, size_mm: float = 80.0, rot_ai: bool 
         m.apply_translation([-(b[0][0] + b[1][0]) / 2.0, -(b[0][1] + b[1][1]) / 2.0, -b[0][2]])
     return m
 
-def smart_bg_mask(rgb_img: Image.Image, tol: int = 38) -> np.ndarray:
+def keep_largest_component(mask: np.ndarray) -> np.ndarray:
+    """Najde největší souvislý objekt uprostřed a smaže malé šumové ostrůvky kolem."""
+    h, w = mask.shape
+    visited = np.zeros_like(mask, dtype=bool)
+    best_pixels = []
+    # Rychlé prohledávání na zmenšené mřížce je spolehlivé i pro velké fotky
+    for r in range(h):
+        for c in range(w):
+            if mask[r, c] and not visited[r, c]:
+                stack = [(r, c)]
+                visited[r, c] = True
+                comp = []
+                while stack:
+                    cr, cc = stack.pop()
+                    comp.append((cr, cc))
+                    for nr, nc in ((cr - 1, cc), (cr + 1, cc), (cr, cc - 1), (cr, cc + 1)):
+                        if 0 <= nr < h and 0 <= nc < w and mask[nr, nc] and not visited[nr, nc]:
+                            visited[nr, nc] = True
+                            stack.append((nr, nc))
+                if len(comp) > len(best_pixels):
+                    best_pixels = comp
+    if not best_pixels:
+        return mask
+    clean = np.zeros_like(mask, dtype=bool)
+    rr, cc = zip(*best_pixels)
+    clean[list(rr), list(cc)] = True
+    return clean
+
+def smart_bg_mask(rgb_img: Image.Image, tol: int = 38, largest_only: bool = True) -> np.ndarray:
     arr = np.asarray(rgb_img, dtype=np.float32)
     h, w, _ = arr.shape
     b = max(3, min(h, w) // 20)
@@ -60,11 +88,36 @@ def smart_bg_mask(rgb_img: Image.Image, tol: int = 38) -> np.ndarray:
     dist = np.linalg.norm(arr - np.median(border, axis=0), axis=2)
     mask = dist > tol
     mi = Image.fromarray((mask * 255).astype(np.uint8)).filter(ImageFilter.MedianFilter(5))
-    return np.asarray(mi) >= 128
+    mask = np.asarray(mi) >= 128
+    if largest_only and np.any(mask):
+        # Pro rychlost hledáme největší objekt v menším rozlišení a zvětšíme zpět
+        small = Image.fromarray((mask * 255).astype(np.uint8)).resize((min(96, w), min(96, h)), Image.Resampling.NEAREST)
+        sm_clean = keep_largest_component(np.asarray(small) >= 128)
+        mask = np.asarray(Image.fromarray((sm_clean * 255).astype(np.uint8)).resize((w, h), Image.Resampling.NEAREST)) >= 128
+    return mask
+
+def crop_image_bytes(raw_bytes: bytes, left_pct: int, right_pct: int, top_pct: int, bot_pct: int) -> tuple[bytes, Image.Image]:
+    img = Image.open(io.BytesIO(raw_bytes)).convert("RGBA")
+    w, h = img.size
+    x1 = int(w * left_pct / 100)
+    x2 = int(w * (100 - right_pct) / 100)
+    y1 = int(h * top_pct / 100)
+    y2 = int(h * (100 - bot_pct) / 100)
+    x2 = max(x1 + 10, x2)
+    y2 = max(y1 + 10, y2)
+
+    preview = img.convert("RGB").copy()
+    draw = ImageDraw.Draw(preview)
+    draw.rectangle([x1, y1, x2, y2], outline="#c6f34b", width=max(4, min(w, h) // 120))
+
+    cropped = img.crop((x1, y1, x2, y2))
+    buf = io.BytesIO()
+    cropped.save(buf, format="PNG")
+    return buf.getvalue(), preview
 
 def build_fast_hd_mesh(
     raw_bytes: bytes,
-    res: int = 220,
+    res: int = 200,
     w_mm: float = 80.0,
     h_mm: float = 10.0,
     base_mm: float = 1.5,
@@ -72,11 +125,11 @@ def build_fast_hd_mesh(
     rem_bg: bool = True,
     tol: int = 38,
     gamma: float = 0.78,
-    smooth: float = 0.6,
+    smooth: float = 0.7,
     bevel: bool = True,
     double_sided: bool = False,
+    largest_only: bool = True,
 ):
-    """Rychlá vektorizovaná generace 3D sítě (až 10x rychlejší než smyčky)."""
     img = Image.open(io.BytesIO(raw_bytes)).convert("RGBA")
     s = res / max(img.size)
     w, h = max(48, int(img.size[0] * s)), max(48, int(img.size[1] * s))
@@ -86,13 +139,13 @@ def build_fast_hd_mesh(
     if np.any(alpha < 240):
         mask = alpha >= 128
     elif rem_bg:
-        mask = smart_bg_mask(ir.convert("RGB"), tol)
+        mask = smart_bg_mask(ir.convert("RGB"), tol=tol, largest_only=largest_only)
         if np.sum(mask) < 0.03 * w * h:
             mask = np.ones((h, w), dtype=bool)
     else:
         mask = np.ones((h, w), dtype=bool)
 
-    gray = ImageOps.autocontrast(ir.convert("L"), cutoff=2).filter(ImageFilter.UnsharpMask(1.0, 120, 2))
+    gray = ImageOps.autocontrast(ir.convert("L"), cutoff=2).filter(ImageFilter.UnsharpMask(1.0, 110, 2))
     if smooth > 0:
         gray = gray.filter(ImageFilter.GaussianBlur(smooth))
 
@@ -119,16 +172,12 @@ def build_fast_hd_mesh(
     act = mask[:-1, :-1] & mask[:-1, 1:] & mask[1:, :-1] & mask[1:, 1:]
     r, c = r_idx[act], c_idx[act]
 
-    t00 = r * w + c
-    t01 = t00 + 1
-    t10 = t00 + w
-    t11 = t10 + 1
+    t00, t01, t10, t11 = r * w + c, r * w + c + 1, r * w + c + w, r * w + c + w + 1
     b00, b01, b10, b11 = t00 + n, t01 + n, t10 + n, t11 + n
 
     faces_top = np.vstack([np.column_stack([t00, t10, t01]), np.column_stack([t01, t10, t11])])
     faces_bot = np.vstack([np.column_stack([b00, b01, b10]), np.column_stack([b01, b11, b10])])
 
-    # Vektorizované boční stěny po obvodu aktivní oblasti
     pad_act = np.pad(act, 1, constant_values=False)
     e_up = act & ~pad_act[:-2, 1:-1]
     e_dn = act & ~pad_act[2:, 1:-1]
@@ -209,7 +258,7 @@ def render_3d(mesh: trimesh.Trimesh, style: str = "Limetkový neon") -> go.Figur
     return fig
 
 st.markdown('<div class="hero-title">Co vytvoříte ve <span>3D</span>?</div>', unsafe_allow_html=True)
-st.markdown('<div class="hero-sub">Ultra rychlý vektorizovaný HD 3D generátor • oboustranný režim • nebo Meshy AI API</div>', unsafe_allow_html=True)
+st.markdown('<div class="hero-sub">2 módy záběru (celá fotka / ořez jen objektu) • automatický i ruční ořez • STL / OBJ / GLB</div>', unsafe_allow_html=True)
 
 mode = st.radio(
     "",
@@ -218,14 +267,47 @@ mode = st.radio(
     label_visibility="collapsed",
 )
 
-left_col, right_col = st.columns([1.0, 1.4], gap="large")
+left_col, right_col = st.columns([1.05, 1.35], gap="large")
 
 with left_col:
     st.markdown('<div class="studio-card">', unsafe_allow_html=True)
     api_key = st.text_input("🔑 Meshy AI API klíč (msy_...)", type="password", placeholder="msy_...") if mode.startswith("🤖") else ""
     uploaded = st.file_uploader("Nahraj fotku objektu (JPG / PNG)", type=["jpg", "jpeg", "png"])
+
+    scope_mode = st.radio(
+        "Co chceš vygenerovat?",
+        ["✂️ Jen objekt (ořez)", "🖼️ Celá fotka"],
+        horizontal=True,
+    )
+
+    processed_bytes = uploaded.getvalue() if uploaded is not None else None
+    crop_method = "🤖 Automatický ořez (odstranit okolí)"
+    bg_tol = 38
+    largest_only = True
+
     if uploaded is not None:
-        st.image(uploaded.getvalue(), caption="Nahraná fotka", use_container_width=True)
+        if scope_mode.startswith("✂️"):
+            crop_method = st.radio(
+                "Jak oříznout?",
+                ["🤖 Automatický ořez (odstranit okolí)", "📐 Ruční ořez (rámeček)"],
+                horizontal=True,
+            )
+            if crop_method.startswith("📐"):
+                r1, r2 = st.columns(2)
+                with r1:
+                    c_left = st.slider("Zleva (%)", 0, 45, 15, 1)
+                    c_top = st.slider("Shora (%)", 0, 45, 15, 1)
+                with r2:
+                    c_right = st.slider("Zprava (%)", 0, 45, 15, 1)
+                    c_bot = st.slider("Zdola (%)", 0, 45, 15, 1)
+                processed_bytes, box_preview = crop_image_bytes(uploaded.getvalue(), c_left, c_right, c_top, c_bot)
+                st.image(box_preview, caption="Zelený rámeček = co se pošle do 3D", use_container_width=True)
+            else:
+                bg_tol = st.slider("Citlivost ořezu pozadí", 10, 110, 38, 2)
+                largest_only = st.checkbox("Nechat jen největší souvislý objekt (smaže šum kolem)", value=True)
+                st.image(uploaded.getvalue(), caption="Nahraná fotka", use_container_width=True)
+        else:
+            st.image(uploaded.getvalue(), caption="Vytlačí se celá fotka", use_container_width=True)
 
     c1, c2 = st.columns(2)
     with c1:
@@ -239,12 +321,10 @@ with left_col:
     if not mode.startswith("🤖"):
         double_sided = st.checkbox("🪙 Oboustranný 3D model (Symmetric / Mince)", value=False)
         with st.expander("⚙️ Pokročilé nastavení povrchu"):
-            rem_bg = st.checkbox("Odstranit pozadí", value=True)
-            bg_tol = st.slider("Citlivost ořezu pozadí", 10, 110, 38, 2)
             h_mm = st.slider("Hloubka / výška (mm)", 2.0, 24.0, 10.0, 0.5)
             base_mm = st.slider("Tloušťka podstavy (mm)", 0.5, 5.0, 1.5, 0.5)
             gamma = st.slider("Kontrast hloubky (Gamma)", 0.4, 1.5, 0.78, 0.05)
-            smooth = st.slider("Vyhlazení šumu", 0.0, 2.0, 0.6, 0.1)
+            smooth = st.slider("Vyhlazení šumu", 0.0, 2.0, 0.7, 0.1)
             bevel = st.checkbox("Zkosené hrany (Bevel)", value=True)
             inv = st.checkbox("Invertovat (tmavý objekt)", value=True)
 
@@ -256,32 +336,34 @@ with right_col:
     st.markdown('<div class="studio-card">', unsafe_allow_html=True)
     view_style = st.selectbox("Styl 3D náhledu", ["Limetkový neon", "Hlína (Clay)", "Tyrkysový kov", "Drátěný (Wireframe)"], label_visibility="collapsed")
 
-    if generate and uploaded is not None:
-        raw = uploaded.getvalue()
+    if generate and processed_bytes is not None:
+        use_rem_bg = scope_mode.startswith("✂️") and crop_method.startswith("🤖")
         if mode.startswith("🤖") and api_key.strip():
             try:
-                mime = "image/png" if uploaded.name.lower().endswith(".png") else "image/jpeg"
-                mesh = postprocess_mesh(generate_with_meshy(api_key, raw, mime, topology), float(target_mm), True)
+                mime = "image/png"
+                mesh = postprocess_mesh(generate_with_meshy(api_key, processed_bytes, mime, topology), float(target_mm), True)
                 st.session_state.update({"last_mesh": mesh, "last_name": export_name, "last_engine": "Meshy AI", "last_mask": None})
             except Exception as e:
                 st.error(f"Meshy AI selhalo: {e}")
         else:
             with st.spinner("Generuji HD 3D síť..."):
                 mesh, mask_img = build_fast_hd_mesh(
-                    raw,
+                    processed_bytes,
                     res=int(detail_res) if not mode.startswith("🤖") else 200,
                     w_mm=float(target_mm),
                     h_mm=float(h_mm) if not mode.startswith("🤖") else 10.0,
                     base_mm=float(base_mm) if not mode.startswith("🤖") else 1.5,
                     invert=inv if not mode.startswith("🤖") else True,
-                    rem_bg=rem_bg if not mode.startswith("🤖") else True,
-                    tol=int(bg_tol) if not mode.startswith("🤖") else 38,
+                    rem_bg=use_rem_bg,
+                    tol=int(bg_tol),
                     gamma=float(gamma) if not mode.startswith("🤖") else 0.78,
-                    smooth=float(smooth) if not mode.startswith("🤖") else 0.6,
+                    smooth=float(smooth) if not mode.startswith("🤖") else 0.7,
                     bevel=bevel if not mode.startswith("🤖") else True,
                     double_sided=double_sided if not mode.startswith("🤖") else False,
+                    largest_only=largest_only,
                 )
-                st.session_state.update({"last_mesh": mesh, "last_name": export_name, "last_engine": "Lokální HD 3D", "last_mask": mask_img})
+                label = "Lokální HD (Celá fotka)" if not scope_mode.startswith("✂️") else ("Lokální HD (Ruční ořez)" if crop_method.startswith("📐") else "Lokální HD (Auto ořez)")
+                st.session_state.update({"last_mesh": mesh, "last_name": export_name, "last_engine": label, "last_mask": mask_img})
 
     if "last_mesh" in st.session_state:
         m = st.session_state["last_mesh"]
@@ -294,7 +376,7 @@ with right_col:
         )
         st.plotly_chart(render_3d(m, view_style), use_container_width=True)
         if st.session_state.get("last_mask") is not None:
-            with st.expander("Zobrazit náhled ořezu pozadí"):
+            with st.expander("Zobrazit náhled ořezu (co šlo do 3D)"):
                 st.image(st.session_state["last_mask"], use_container_width=True)
         sb, ob, gb = io.BytesIO(), io.BytesIO(), io.BytesIO()
         m.export(sb, file_type="stl")
@@ -306,5 +388,5 @@ with right_col:
         with d2: st.download_button("⬇️ .OBJ", ob.getvalue(), f"{fn}.obj", "text/plain")
         with d3: st.download_button("⬇️ .GLB", gb.getvalue(), f"{fn}.glb", "model/gltf-binary")
     else:
-        st.markdown('<div style="text-align:center;color:#94a3b8;padding:140px 20px;"><div style="font-size:3rem;margin-bottom:12px;">🧊</div>Nahraj vlevo fotku a klikni na <b>Generovat 3D model →</b>.<br>Nová vektorizovaná síť zvládne i 320 px během chvilky.</div>', unsafe_allow_html=True)
+        st.markdown('<div style="text-align:center;color:#94a3b8;padding:140px 20px;"><div style="font-size:3rem;margin-bottom:12px;">🧊</div>Vyber vlevo <b>Jen objekt (ořez)</b> nebo <b>Celá fotka</b>, nahraj obrázek a klikni na <b>Generovat 3D model →</b>.</div>', unsafe_allow_html=True)
     st.markdown("</div>", unsafe_allow_html=True)
