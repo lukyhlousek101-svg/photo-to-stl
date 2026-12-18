@@ -50,11 +50,9 @@ def postprocess_mesh(mesh: trimesh.Trimesh, size_mm: float = 80.0, rot_ai: bool 
     return m
 
 def keep_largest_component(mask: np.ndarray) -> np.ndarray:
-    """Najde největší souvislý objekt uprostřed a smaže malé šumové ostrůvky kolem."""
     h, w = mask.shape
     visited = np.zeros_like(mask, dtype=bool)
     best_pixels = []
-    # Rychlé prohledávání na zmenšené mřížce je spolehlivé i pro velké fotky
     for r in range(h):
         for c in range(w):
             if mask[r, c] and not visited[r, c]:
@@ -77,7 +75,36 @@ def keep_largest_component(mask: np.ndarray) -> np.ndarray:
     clean[list(rr), list(cc)] = True
     return clean
 
-def smart_bg_mask(rgb_img: Image.Image, tol: int = 38, largest_only: bool = True) -> np.ndarray:
+def otsu_threshold(gray_arr: np.ndarray) -> float:
+    hist, bins = np.histogram(gray_arr.ravel(), bins=256, range=(0, 256))
+    total = gray_arr.size
+    sum_total = np.dot(np.arange(256), hist)
+    sum_b = 0.0
+    w_b = 0.0
+    max_var = 0.0
+    threshold = 128.0
+    for i in range(256):
+        w_b += hist[i]
+        if w_b == 0:
+            continue
+        w_f = total - w_b
+        if w_f == 0:
+            break
+        sum_b += i * hist[i]
+        m_b = sum_b / w_b
+        m_f = (sum_total - sum_b) / w_f
+        var_between = w_b * w_f * (m_b - m_f) ** 2
+        if var_between > max_var:
+            max_var = var_between
+            threshold = float(i)
+    return threshold
+
+def smart_object_mask(rgb_img: Image.Image, tol: int = 38, invert: bool = True, largest_only: bool = True) -> np.ndarray:
+    """Kombinuje kontrast (Otsu) a barvu okrajů, aby lépe oddělil objekt od složitého pozadí."""
+    gray = np.asarray(ImageOps.autocontrast(rgb_img.convert("L"), cutoff=2).filter(ImageFilter.GaussianBlur(1.0)), dtype=np.float32)
+    th = otsu_threshold(gray)
+    mask_lum = (gray < th) if invert else (gray > th)
+
     arr = np.asarray(rgb_img, dtype=np.float32)
     h, w, _ = arr.shape
     b = max(3, min(h, w) // 20)
@@ -86,11 +113,17 @@ def smart_bg_mask(rgb_img: Image.Image, tol: int = 38, largest_only: bool = True
         arr[:, :b].reshape(-1, 3), arr[:, -b:].reshape(-1, 3),
     ], axis=0)
     dist = np.linalg.norm(arr - np.median(border, axis=0), axis=2)
-    mask = dist > tol
+    mask_col = dist > tol
+
+    # Průnik odstraní většinu textu a šumu z pozadí
+    mask = mask_lum & mask_col
+    if np.sum(mask) < 0.03 * h * w:
+        mask = mask_lum
+
     mi = Image.fromarray((mask * 255).astype(np.uint8)).filter(ImageFilter.MedianFilter(5))
     mask = np.asarray(mi) >= 128
+
     if largest_only and np.any(mask):
-        # Pro rychlost hledáme největší objekt v menším rozlišení a zvětšíme zpět
         small = Image.fromarray((mask * 255).astype(np.uint8)).resize((min(96, w), min(96, h)), Image.Resampling.NEAREST)
         sm_clean = keep_largest_component(np.asarray(small) >= 128)
         mask = np.asarray(Image.fromarray((sm_clean * 255).astype(np.uint8)).resize((w, h), Image.Resampling.NEAREST)) >= 128
@@ -125,7 +158,7 @@ def build_fast_hd_mesh(
     rem_bg: bool = True,
     tol: int = 38,
     gamma: float = 0.78,
-    smooth: float = 0.7,
+    smooth: float = 0.8,
     bevel: bool = True,
     double_sided: bool = False,
     largest_only: bool = True,
@@ -139,13 +172,22 @@ def build_fast_hd_mesh(
     if np.any(alpha < 240):
         mask = alpha >= 128
     elif rem_bg:
-        mask = smart_bg_mask(ir.convert("RGB"), tol=tol, largest_only=largest_only)
+        mask = smart_object_mask(ir.convert("RGB"), tol=tol, invert=invert, largest_only=largest_only)
         if np.sum(mask) < 0.03 * w * h:
             mask = np.ones((h, w), dtype=bool)
     else:
         mask = np.ones((h, w), dtype=bool)
 
-    gray = ImageOps.autocontrast(ir.convert("L"), cutoff=2).filter(ImageFilter.UnsharpMask(1.0, 110, 2))
+    # Ořízne prázdné okraje kolem detekovaného objektu (Tight Bounding Box)
+    ys, xs = np.where(mask)
+    if len(ys) > 10 and len(xs) > 10:
+        y0, y1 = max(0, ys.min() - 2), min(h, ys.max() + 3)
+        x0, x1 = max(0, xs.min() - 2), min(w, xs.max() + 3)
+        mask = mask[y0:y1, x0:x1]
+        ir = ir.crop((x0, y0, x1, y1))
+        w, h = ir.size
+
+    gray = ImageOps.autocontrast(ir.convert("L"), cutoff=2).filter(ImageFilter.UnsharpMask(1.0, 95, 3))
     if smooth > 0:
         gray = gray.filter(ImageFilter.GaussianBlur(smooth))
 
@@ -155,7 +197,7 @@ def build_fast_hd_mesh(
     lum = np.power(np.clip(lum, 0.0, 1.0), gamma)
 
     if bevel and rem_bg:
-        ew = np.asarray(Image.fromarray((mask * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(1.5)), dtype=np.float32) / 255.0
+        ew = np.asarray(Image.fromarray((mask * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(1.8)), dtype=np.float32) / 255.0
         lum *= np.clip(ew * 1.15, 0.0, 1.0)
 
     z_top = base_mm + lum * h_mm
@@ -258,11 +300,11 @@ def render_3d(mesh: trimesh.Trimesh, style: str = "Limetkový neon") -> go.Figur
     return fig
 
 st.markdown('<div class="hero-title">Co vytvoříte ve <span>3D</span>?</div>', unsafe_allow_html=True)
-st.markdown('<div class="hero-sub">2 módy záběru (celá fotka / ořez jen objektu) • automatický i ruční ořez • STL / OBJ / GLB</div>', unsafe_allow_html=True)
+st.markdown('<div class="hero-sub">Chytrá izolace objektu (Otsu + ořez pozadí) • ruční rámeček • STL / OBJ / GLB</div>', unsafe_allow_html=True)
 
 mode = st.radio(
     "",
-    ["💎 Lokální HD 3D (vždy funguje)", "🤖 Meshy AI API (vyžaduje platný klíč)"],
+    ["💎 Lokální HD 3D (neomezeně zdarma)", "🤖 Meshy AI API (vyžaduje platný klíč)"],
     horizontal=True,
     label_visibility="collapsed",
 )
@@ -295,11 +337,11 @@ with left_col:
             if crop_method.startswith("📐"):
                 r1, r2 = st.columns(2)
                 with r1:
-                    c_left = st.slider("Zleva (%)", 0, 45, 15, 1)
-                    c_top = st.slider("Shora (%)", 0, 45, 15, 1)
+                    c_left = st.slider("Zleva (%)", 0, 45, 20, 1)
+                    c_top = st.slider("Shora (%)", 0, 45, 20, 1)
                 with r2:
-                    c_right = st.slider("Zprava (%)", 0, 45, 15, 1)
-                    c_bot = st.slider("Zdola (%)", 0, 45, 15, 1)
+                    c_right = st.slider("Zprava (%)", 0, 45, 20, 1)
+                    c_bot = st.slider("Zdola (%)", 0, 45, 20, 1)
                 processed_bytes, box_preview = crop_image_bytes(uploaded.getvalue(), c_left, c_right, c_top, c_bot)
                 st.image(box_preview, caption="Zelený rámeček = co se pošle do 3D", use_container_width=True)
             else:
@@ -324,7 +366,7 @@ with left_col:
             h_mm = st.slider("Hloubka / výška (mm)", 2.0, 24.0, 10.0, 0.5)
             base_mm = st.slider("Tloušťka podstavy (mm)", 0.5, 5.0, 1.5, 0.5)
             gamma = st.slider("Kontrast hloubky (Gamma)", 0.4, 1.5, 0.78, 0.05)
-            smooth = st.slider("Vyhlazení šumu", 0.0, 2.0, 0.7, 0.1)
+            smooth = st.slider("Vyhlazení šumu", 0.0, 2.5, 0.9, 0.1)
             bevel = st.checkbox("Zkosené hrany (Bevel)", value=True)
             inv = st.checkbox("Invertovat (tmavý objekt)", value=True)
 
@@ -337,11 +379,10 @@ with right_col:
     view_style = st.selectbox("Styl 3D náhledu", ["Limetkový neon", "Hlína (Clay)", "Tyrkysový kov", "Drátěný (Wireframe)"], label_visibility="collapsed")
 
     if generate and processed_bytes is not None:
-        use_rem_bg = scope_mode.startswith("✂️") and crop_method.startswith("🤖")
+        use_rem_bg = scope_mode.startswith("✂️")
         if mode.startswith("🤖") and api_key.strip():
             try:
-                mime = "image/png"
-                mesh = postprocess_mesh(generate_with_meshy(api_key, processed_bytes, mime, topology), float(target_mm), True)
+                mesh = postprocess_mesh(generate_with_meshy(api_key, processed_bytes, "image/png", topology), float(target_mm), True)
                 st.session_state.update({"last_mesh": mesh, "last_name": export_name, "last_engine": "Meshy AI", "last_mask": None})
             except Exception as e:
                 st.error(f"Meshy AI selhalo: {e}")
@@ -357,7 +398,7 @@ with right_col:
                     rem_bg=use_rem_bg,
                     tol=int(bg_tol),
                     gamma=float(gamma) if not mode.startswith("🤖") else 0.78,
-                    smooth=float(smooth) if not mode.startswith("🤖") else 0.7,
+                    smooth=float(smooth) if not mode.startswith("🤖") else 0.9,
                     bevel=bevel if not mode.startswith("🤖") else True,
                     double_sided=double_sided if not mode.startswith("🤖") else False,
                     largest_only=largest_only,
@@ -376,7 +417,7 @@ with right_col:
         )
         st.plotly_chart(render_3d(m, view_style), use_container_width=True)
         if st.session_state.get("last_mask") is not None:
-            with st.expander("Zobrazit náhled ořezu (co šlo do 3D)"):
+            with st.expander("Zobrazit náhled ořezu (co přesně šlo do 3D)"):
                 st.image(st.session_state["last_mask"], use_container_width=True)
         sb, ob, gb = io.BytesIO(), io.BytesIO(), io.BytesIO()
         m.export(sb, file_type="stl")
