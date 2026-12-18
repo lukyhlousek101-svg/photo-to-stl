@@ -390,4 +390,30 @@ with right_col:
             f'<span class="stat-pill">🔺 {len(m.faces):,} trojúhelníků</span>',
             unsafe_allow_html=True,
         )
-        st.plotly_chart(render_3d(m, view
+        st.plotly_chart(render_3d(m, view_style=view_style), use_container_width=True)
+
+        stl_buf, obj_buf, glb_buf = io.BytesIO(), io.BytesIO(), io.BytesIO()
+        m.export(stl_buf, file_type="stl")
+        m.export(obj_buf, file_type="obj")
+        m.export(glb_buf, file_type="glb")
+
+        fname = st.session_state.get("last_name", "muj_3d_model")
+        d1, d2, d3 = st.columns(3)
+        with d1:
+            st.download_button("⬇️ .STL", stl_buf.getvalue(), f"{fname}.stl", "application/octet-stream")
+        with d2:
+            st.download_button("⬇️ .OBJ", obj_buf.getvalue(), f"{fname}.obj", "text/plain")
+        with d3:
+            st.download_button("⬇️ .GLB", glb_buf.getvalue(), f"{fname}.glb", "model/gltf-binary")
+    else:
+        st.markdown(
+            """
+            <div style="text-align:center; color:#94a3b8; padding: 130px 20px;">
+                <div style="font-size:3rem; margin-bottom:12px;">🧊</div>
+                Nahraj vlevo fotku objektu a klikni na <b>Generovat 3D model →</b>.<br>
+                Tady se ti zobrazí opravený, vycentrovaný 3D model připravený rovnou pro 3D tisk.
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+    st.markdown('</div>', unsafe_allow_html=True)
