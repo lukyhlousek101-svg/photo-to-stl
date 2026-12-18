@@ -3,10 +3,11 @@ import io
 import time
 import numpy as np
 import requests
-from PIL import Image, ImageDraw, ImageFilter, ImageOps
+from PIL import Image, ImageFilter, ImageOps
 import streamlit as st
 import trimesh
 import plotly.graph_objects as go
+from streamlit_cropper import st_cropper
 
 st.set_page_config(page_title="Photo to STL Pro | Multi-View 3D Studio", page_icon="🧊", layout="wide", initial_sidebar_state="collapsed")
 
@@ -121,16 +122,6 @@ def extract_obj(raw, tol=38, invert=True, rem_bg=True, largest=True, fill=True):
         mask, img = mask[y0:y1, x0:x1], img.crop((x0, y0, x1, y1))
     return img, mask
 
-def crop_bytes(raw, l, r, t, b):
-    img = Image.open(io.BytesIO(raw)).convert("RGBA")
-    w, h = img.size
-    x1, x2, y1, y2 = int(w*l/100), int(w*(100-r)/100), int(h*t/100), int(h*(100-b)/100)
-    x2, y2 = max(x1+10, x2), max(y1+10, y2)
-    prv = img.convert("RGB").copy()
-    ImageDraw.Draw(prv).rectangle([x1, y1, x2, y2], outline="#c6f34b", width=max(4, min(w, h)//120))
-    buf = io.BytesIO(); img.crop((x1, y1, x2, y2)).save(buf, format="PNG")
-    return buf.getvalue(), prv
-
 def hmap(img, tw, th, inv, gamma, smooth, sharp):
     g = ImageOps.autocontrast(img.resize((tw, th), Image.Resampling.LANCZOS).convert("L"), cutoff=2)
     if sharp > 0: g = g.filter(ImageFilter.UnsharpMask(1.0, sharp, 2))
@@ -216,7 +207,7 @@ def render_3d(mesh, style="Limetkový neon"):
     return fig
 
 st.markdown('<div class="hero-title">Co vytvoříte ve <span>3D</span>?</div>', unsafe_allow_html=True)
-st.markdown('<div class="hero-sub">Multi-View (až 4 pohledy) • opravené zalepení děr • STL / OBJ / GLB</div>', unsafe_allow_html=True)
+st.markdown('<div class="hero-sub">Multi-View (až 4 pohledy) • interaktivní ořez myší • zalepení děr • STL / OBJ / GLB</div>', unsafe_allow_html=True)
 mode = st.radio("", ["💎 Lokální HD 3D (Multi-View, zdarma)", "🤖 Meshy AI API (vyžaduje platný klíč)"], horizontal=True, label_visibility="collapsed")
 left_col, right_col = st.columns([1.08, 1.32], gap="large")
 
@@ -234,13 +225,14 @@ with left_col:
     scope = st.radio("Co chceš vygenerovat?", ["✂️ Jen objekt (ořez)", "🖼️ Celá fotka"], horizontal=True)
     f_bytes, crop_m, tol, largest, fill = (img_f.getvalue() if img_f else None), "🤖 Auto", 38, True, True
     if img_f and scope.startswith("✂️"):
-        crop_m = st.radio("Jak oříznout?", ["🤖 Automatický ořez", "📐 Ruční ořez (rámeček)"], horizontal=True)
+        crop_m = st.radio("Jak oříznout?", ["🤖 Automatický ořez", "📐 Ruční ořez (myší)"], horizontal=True)
         if crop_m.startswith("📐"):
-            r1, r2 = st.columns(2)
-            with r1: cl = st.slider("Zleva (%)", 0, 45, 20); ct = st.slider("Shora (%)", 0, 45, 20)
-            with r2: cr = st.slider("Zprava (%)", 0, 45, 20); cb = st.slider("Zdola (%)", 0, 45, 20)
-            f_bytes, bp = crop_bytes(img_f.getvalue(), cl, cr, ct, cb)
-            st.image(bp, caption="Zelený rámeček = hlavní pohled", use_container_width=True)
+            st.caption("Táhni a roztahuj limetkový rámeček myší kolem objektu:")
+            img_for_crop = Image.open(io.BytesIO(img_f.getvalue())).convert("RGB")
+            cropped_img = st_cropper(img_for_crop, realtime_update=True, box_color="#c6f34b", aspect_ratio=None, key="interactive_cropper")
+            buf = io.BytesIO(); cropped_img.save(buf, format="PNG")
+            f_bytes = buf.getvalue()
+            st.image(cropped_img, caption="Výřez, který půjde do 3D", width=220)
         else:
             tol = st.slider("Citlivost ořezu pozadí", 10, 110, 38, 2)
             fc1, fc2 = st.columns(2)
