@@ -5,300 +5,163 @@ import tempfile
 import time
 import cv2
 import numpy as np
-import plotly.graph_objects as go
 import requests
+from PIL import Image, ImageFilter, ImageOps
 import streamlit as st
 import trimesh
-from PIL import Image, ImageFilter, ImageOps
+import plotly.graph_objects as go
 from streamlit_cropper import st_cropper
 
 st.set_page_config(
-    page_title="3D Scanner Pro",
+    page_title="3D Scanner Pro | Studio",
     page_icon="🧊",
     layout="wide",
+    initial_sidebar_state="expanded"
 )
 
 st.markdown("""
 <style>
-.stApp { background: #0b0f19; color: #f1f5f9; }
-.main-header {
-    font-size: 2.4rem;
-    font-weight: 800;
-    background: linear-gradient(90deg, #3b82f6, #10b981);
-    -webkit-background-clip: text;
-    -webkit-text-fill-color: transparent;
-    margin-bottom: 0;
-}
-.sub-header { color: #94a3b8; font-size: 1rem; margin-bottom: 1.5rem; }
-div.stButton > button {
-    background: #10b981 !important;
-    color: #fff !important;
-    border: none !important;
-    border-radius: 8px !important;
-    padding: 0.75rem !important;
-    font-weight: 700 !important;
-    width: 100%;
-}
-div.stDownloadButton > button {
-    background: #1e293b !important;
-    color: #38bdf8 !important;
-    border: 1px solid #38bdf8 !important;
-    border-radius: 8px !important;
-    width: 100%;
-}
-.metric-box {
-    background: #1e293b;
-    padding: 12px;
-    border-radius: 10px;
-    text-align: center;
-    border: 1px solid #334155;
-}
-.metric-val { font-size: 1.25rem; font-weight: 700; color: #10b981; }
-.metric-lbl { font-size: 0.75rem; color: #94a3b8; text-transform: uppercase; }
+    .stApp { background: #0b0f19; color: #f1f5f9; font-family: 'Inter', sans-serif; }
+    .main-header { font-size: 2.8rem; font-weight: 900; background: linear-gradient(90deg, #3b82f6, #10b981); -webkit-background-clip: text; -webkit-text-fill-color: transparent; margin-bottom: 0px; }
+    .sub-header { color: #64748b; font-size: 1.1rem; margin-bottom: 2.5rem; }
+    .stTabs [data-baseweb="tab-list"] { gap: 8px; background-color: #1e293b; padding: 10px; border-radius: 12px; }
+    .stTabs [data-baseweb="tab"] { background-color: transparent; border-radius: 8px; padding: 10px 20px; color: #94a3b8; }
+    .stTabs [aria-selected="true"] { background-color: #3b82f6 !important; color: white !important; font-weight: bold; }
+    div.stButton > button { background: #10b981 !important; color: #fff !important; border: none !important; border-radius: 8px !important; padding: 0.8rem !important; font-weight: bold !important; width: 100%; transition: all 0.3s; }
+    div.stButton > button:hover { background: #059669 !important; transform: translateY(-2px); }
+    div.stDownloadButton > button { background: #1e293b !important; color: #38bdf8 !important; border: 1px solid #38bdf8 !important; border-radius: 8px !important; width: 100%; }
+    .metric-box { background: #1e293b; padding: 15px; border-radius: 10px; text-align: center; border: 1px solid #334155; }
+    .metric-val { font-size: 1.5rem; font-weight: bold; color: #10b981; }
+    .metric-lbl { font-size: 0.8rem; color: #94a3b8; text-transform: uppercase; }
+    .slot-label { font-size: 0.85rem; font-weight: 700; color: #cbd5e1; margin-bottom: 4px; }
 </style>
 """, unsafe_allow_html=True)
 
-
-def fill_holes(m):
-    h, w = m.shape
-    pad = np.pad(m, 1, constant_values=False)
-    vis = np.zeros_like(pad, dtype=bool)
+def fill_mask_holes(mask: np.ndarray) -> np.ndarray:
+    h, w = mask.shape
+    pad = np.pad(mask, 1, constant_values=False)
+    visited = np.zeros_like(pad, dtype=bool)
     stack = [(0, 0)]
-    vis[0, 0] = True
+    visited[0, 0] = True
     while stack:
         r, c = stack.pop()
         for nr, nc in ((r - 1, c), (r + 1, c), (r, c - 1), (r, c + 1)):
-            if 0 <= nr < h + 2 and 0 <= nc < w + 2:
-                if not pad[nr, nc] and not vis[nr, nc]:
-                    vis[nr, nc] = True
-                    stack.append((nr, nc))
-    return ~vis[1:-1, 1:-1]
+            if 0 <= nr < h + 2 and 0 <= nc < w + 2 and not pad[nr, nc] and not visited[nr, nc]:
+                visited[nr, nc] = True
+                stack.append((nr, nc))
+    return ~visited[1:-1, 1:-1]
 
-
-def get_mask(raw, tol, inv, fill):
-    img = Image.open(io.BytesIO(raw)).convert("RGBA")
+def get_clean_mask(raw_bytes: bytes, tol: int, inv: bool, fill: bool) -> tuple:
+    img = Image.open(io.BytesIO(raw_bytes)).convert("RGBA")
     arr = np.asarray(img.convert("RGB"), dtype=np.float32)
     h, w = arr.shape[:2]
-
-    gray_img = ImageOps.autocontrast(img.convert("L"), cutoff=2)
-    gray_blur = gray_img.filter(ImageFilter.GaussianBlur(1.0))
-    gray = np.asarray(gray_blur, dtype=np.float32)
-
-    hist, _ = np.histogram(gray.ravel(), bins=256, range=(0, 256))
-    tot = gray.size
-    stot = np.dot(np.arange(256), hist)
-    sb = 0.0
-    wb = 0.0
-    mv = 0.0
-    th = 128.0
-
+    gray = ImageOps.autocontrast(img.convert("L"), cutoff=2).filter(ImageFilter.GaussianBlur(1.0))
+    g_arr = np.asarray(gray, dtype=np.float32)
+    hist, _ = np.histogram(g_arr.ravel(), bins=256, range=(0, 256))
+    total = g_arr.size
+    sum_total = np.dot(np.arange(256), hist)
+    sum_b, w_b, max_var, threshold = 0.0, 0.0, 0.0, 128.0
     for i in range(256):
-        wb += hist[i]
-        if wb == 0:
+        w_b += hist[i]
+        if w_b == 0:
             continue
-        wf = tot - wb
-        if wf == 0:
+        w_f = total - w_b
+        if w_f == 0:
             break
-        sb += i * hist[i]
-        vb = wb * wf * ((sb / wb) - ((stot - sb) / wf)) ** 2
-        if vb > mv:
-            mv = vb
-            th = float(i)
-
-    ml = (gray < th) if inv else (gray > th)
+        sum_b += i * hist[i]
+        var_between = w_b * w_f * ((sum_b / w_b) - ((sum_total - sum_b) / w_f)) ** 2
+        if var_between > max_var:
+            max_var = var_between
+            threshold = float(i)
+    mask_lum = (g_arr < threshold) if inv else (g_arr > threshold)
     b = max(3, min(h, w) // 20)
-
     p1 = arr[:b, :].reshape(-1, 3)
     p2 = arr[-b:, :].reshape(-1, 3)
     p3 = arr[:, :b].reshape(-1, 3)
     p4 = arr[:, -b:].reshape(-1, 3)
-    brd = np.concatenate((p1, p2, p3, p4), axis=0)
-
-    mc = np.linalg.norm(arr - np.median(brd, axis=0), axis=2) > tol
-    m = ml & mc
-    if np.sum(m) < 0.02 * h * w:
-        m = ml
-
-    m_img = Image.fromarray((m * 255).astype(np.uint8))
-    m = np.asarray(m_img.filter(ImageFilter.MedianFilter(5))) >= 128
+    border = np.concatenate((p1, p2, p3, p4), axis=0)
+    mask_col = np.linalg.norm(arr - np.median(border, axis=0), axis=2) > tol
+    mask = mask_lum & mask_col
+    if np.sum(mask) < 0.02 * h * w:
+        mask = mask_lum
+    mask = np.asarray(Image.fromarray((mask * 255).astype(np.uint8)).filter(ImageFilter.MedianFilter(5))) >= 128
     if fill:
-        m = fill_holes(m)
-
-    ys, xs = np.where(m)
+        mask = fill_mask_holes(mask)
+    ys, xs = np.where(mask)
     if len(ys) > 10 and len(xs) > 10:
-        y0 = max(0, ys.min() - 2)
-        y1 = min(h, ys.max() + 3)
-        x0 = max(0, xs.min() - 2)
-        x1 = min(w, xs.max() + 3)
-        return img.crop((x0, y0, x1, y1)), m[y0:y1, x0:x1]
-    return img, m
+        y0, y1 = max(0, ys.min() - 2), min(h, ys.max() + 3)
+        x0, x1 = max(0, xs.min() - 2), min(w, xs.max() + 3)
+        return img.crop((x0, y0, x1, y1)), mask[y0:y1, x0:x1]
+    return img, mask
 
-
-def extract_video(vid_bytes, num):
+def extract_video_frames(video_bytes: bytes, num_frames: int) -> list:
     with tempfile.NamedTemporaryFile(delete=False, suffix=".mp4") as tmp:
-        tmp.write(vid_bytes)
-        tp = tmp.name
-
-    cap = cv2.VideoCapture(tp)
-    tot = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    if tot < num:
+        tmp.write(video_bytes)
+        tmp_path = tmp.name
+    cap = cv2.VideoCapture(tmp_path)
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    if total_frames < num_frames:
         cap.release()
-        os.unlink(tp)
-        raise RuntimeError("Video je kratke.")
-
-    seg = tot // num
-    frames = []
-    for i in range(num):
-        bs = -1.0
-        bf = None
-        start_f = i * seg
-        end_f = min(tot, (i + 1) * seg)
-        step = max(1, seg // 5)
-        for idx in range(start_f, end_f, step):
+        os.unlink(tmp_path)
+        raise RuntimeError("Video je prilis kratke.")
+    segment_length = total_frames // num_frames
+    frames_bytes = []
+    for i in range(num_frames):
+        start_idx = i * segment_length
+        end_idx = min(total_frames, (i + 1) * segment_length)
+        best_score = -1.0
+        best_frame = None
+        for idx in range(start_idx, end_idx, max(1, (end_idx - start_idx) // 5)):
             cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
-            ok, f = cap.read()
-            if not ok:
+            success, frame = cap.read()
+            if not success:
                 continue
-            gray = cv2.cvtColor(f, cv2.COLOR_BGR2GRAY)
-            sc = float(cv2.Laplacian(gray, cv2.CV_64F).var())
-            if sc > bs:
-                bs = sc
-                bf = f
-        if bf is not None:
-            rgb = cv2.cvtColor(bf, cv2.COLOR_BGR2RGB)
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            score = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+            if score > best_score:
+                best_score = score
+                best_frame = frame
+        if best_frame is not None:
+            rgb = cv2.cvtColor(best_frame, cv2.COLOR_BGR2RGB)
             buf = io.BytesIO()
             Image.fromarray(rgb).save(buf, format="PNG")
-            frames.append(buf.getvalue())
-
+            frames_bytes.append(buf.getvalue())
     cap.release()
-    os.unlink(tp)
-    return frames
+    os.unlink(tmp_path)
+    return frames_bytes
 
-
-def postprocess(m, size, rot=False, sm=0):
+def postprocess_mesh(mesh: trimesh.Trimesh, size_mm: float, rot_ai: bool = False, smooth_iters: int = 0) -> trimesh.Trimesh:
+    m = mesh.copy()
     try:
         m.update_faces(m.nondegenerate_faces())
+    except Exception:
+        pass
+    try:
         m.update_faces(m.unique_faces())
     except Exception:
         pass
     m.remove_unreferenced_vertices()
-    if sm > 0 and len(m.vertices) > 0:
+    if smooth_iters > 0 and len(m.vertices) > 0:
         try:
-            trimesh.smoothing.filter_laplacian(m, lamb=0.45, iterations=sm)
+            trimesh.smoothing.filter_laplacian(m, lamb=0.45, iterations=smooth_iters)
         except Exception:
             pass
-    if rot:
-        mat = trimesh.transformations.rotation_matrix(np.radians(90), [1, 0, 0])
-        m.apply_transform(mat)
-    md = float(np.max(m.extents))
-    if md > 1e-5:
-        m.apply_scale(size / md)
+    if rot_ai:
+        m.apply_transform(trimesh.transformations.rotation_matrix(np.radians(90), [1, 0, 0]))
+    max_dim = float(np.max(m.extents))
+    if max_dim > 1e-5:
+        m.apply_scale(size_mm / max_dim)
     if len(m.vertices) > 0:
         b = m.bounds
-        shift = [-(b[0][0] + b[1][0]) / 2, -(b[0][1] + b[1][1]) / 2, -b[0][2]]
-        m.apply_translation(shift)
+        m.apply_translation([-(b[0][0] + b[1][0]) / 2.0, -(b[0][1] + b[1][1]) / 2.0, -b[0][2]])
     return m
 
-
-def build_hull(prs, res, sz, inv, tol, fil, sm):
-    vol = np.ones((res, res, res), dtype=bool)
-    coords = np.linspace(-1.0, 1.0, res, dtype=np.float32)
+def build_visual_hull_3d(frames_with_angles: list, vox_res: int, size_mm: float, inv: bool, tol: int, fill: bool, smooth: int):
+    vol = np.ones((vox_res, vox_res, vox_res), dtype=bool)
+    coords = np.linspace(-1.0, 1.0, vox_res, dtype=np.float32)
     X, Y = np.meshgrid(coords, coords, indexing="ij")
-    prv = None
-
-    for raw, deg in prs:
-        _, m = get_mask(raw, tol, inv, fil)
-        sc = (res - 4) / max(m.shape)
-        nw = max(1, int(m.shape[1] * sc))
-        nh = max(1, int(m.shape[0] * sc))
-        m_img = Image.fromarray((m * 255).astype(np.uint8))
-        rm = np.asarray(m_img.resize((nw, nh), Image.Resampling.NEAREST)) >= 128
-
-        sq = np.zeros((res, res), dtype=bool)
-        ys = (res - nh) // 2
-        xs = (res - nw) // 2
-        sq[ys:ys + nh, xs:xs + nw] = rm
-        sq = np.flipud(sq)
-        if prv is None:
-            prv = sq
-
-        rad = np.radians(deg)
-        u = X * np.cos(rad) + Y * np.sin(rad)
-        ui = np.clip(((u + 1.0) * 0.5 * (res - 1)).round().astype(np.int32), 0, res - 1)
-        vol &= sq[:, ui].transpose(1, 2, 0)
-
-    if not np.any(vol):
-        raise RuntimeError("Prazdny tvar. Uprav citlivost pozadi.")
-    m = trimesh.voxel.VoxelGrid(encoding=vol).marching_cubes
-    prv_img = Image.fromarray((np.flipud(prv) * 255).astype(np.uint8))
-    return postprocess(m, sz, False, sm), prv_img
-
-
-def build_relief(raw, sz, dp, bs, inv, tol, fil, sm):
-    img, m = get_mask(raw, tol, inv, fil)
-    sc = 240 / max(img.size)
-    w = max(50, int(img.size[0] * sc))
-    h = max(50, int(img.size[1] * sc))
-    m_img = Image.fromarray((m * 255).astype(np.uint8))
-    rm = np.asarray(m_img.resize((w, h), Image.Resampling.NEAREST)) >= 128
-
-    g = img.resize((w, h), Image.Resampling.LANCZOS).convert("L")
-    g = ImageOps.autocontrast(g, cutoff=2).filter(ImageFilter.UnsharpMask(1.0, 120, 2))
-    lum = np.asarray(g, dtype=np.float32) / 255.0
-    if inv:
-        lum = 1.0 - lum
-
-    zt = bs + np.power(np.clip(lum, 0.0, 1.0), 0.78) * dp
-    zb = np.zeros_like(zt)
-    xs = np.linspace(0, sz * (w / max(w, h)), w)
-    ys = np.linspace(sz * (h / max(w, h)), 0, h)
-    X, Y = np.meshgrid(xs, ys)
-
-    v_top = np.column_stack((X.ravel(), Y.ravel(), zt.ravel()))
-    v_bot = np.column_stack((X.ravel(), Y.ravel(), zb.ravel()))
-    verts = np.vstack((v_top, v_bot))
-
-    n = w * h
-    ri, ci = np.meshgrid(np.arange(h - 1), np.arange(w - 1), indexing="ij")
-    act = rm[:-1, :-1] & rm[:-1, 1:] & rm[1:, :-1] & rm[1:, 1:]
-    r = ri[act]
-    c = ci[act]
-
-    t00 = r * w + c
-    t01 = t00 + 1
-    t10 = t00 + w
-    t11 = t10 + 1
-    b00 = t00 + n
-    b01 = t01 + n
-    b10 = t10 + n
-    b11 = t11 + n
-
-    ft = np.vstack((np.column_stack((t00, t10, t01)), np.column_stack((t01, t10, t11))))
-    fb = np.vstack((np.column_stack((b00, b01, b10)), np.column_stack((b01, b11, b10))))
-    pa = np.pad(act, 1, constant_values=False)
-
-    def wall(cnd, a, b, c_, d):
-        rr = ri[cnd]
-        cc = ci[cnd]
-        if len(rr) == 0:
-            return np.empty((0, 3), dtype=np.int64)
-        bx = rr * w + cc
-        return np.vstack((np.column_stack((bx + a, bx + b, bx + c_)), np.column_stack((bx + b, bx + d, bx + c_))))
-
-    w1 = wall(act & ~pa[:-2, 1:-1], 0, 1, n, n + 1)
-    w2 = wall(act & ~pa[2:, 1:-1], w, w + n, w + 1, w + n + 1)
-    w3 = wall(act & ~pa[1:-1, :-2], 0, n, w, w + n)
-    w4 = wall(act & ~pa[1:-1, 2:], 1, w + 1, n + 1, w + n + 1)
-
-    faces = np.vstack((ft, fb, w1, w2, w3, w4))
-    mesh = trimesh.Trimesh(vertices=verts, faces=faces, process=True)
-    prv = np.asarray(img.resize((w, h), Image.Resampling.LANCZOS)).copy()
-    prv[:, :, 3] = np.where(rm, 255, 25)
-    return postprocess(mesh, sz, False, sm), Image.fromarray(prv)
-
-
-def render_3d(m):
-    v = m.vertices
-    f = m.faces
-    lgt = dict(ambient=0.5, diffuse=0.8, roughness=0.3, specular=0.2)
-    m3d = go
+    preview_img = None
+    for raw_bytes, angle_deg in frames_with_angles:
+        _, mask = get_clean_mask(raw_bytes, tol, inv, fill)
+        scale = (vox_res - 4) / max(mask.shape)
+        nw, nh = max(1, int(mask.shape[1] * scale)), max
