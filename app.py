@@ -58,10 +58,7 @@ def get_mask(raw, tol, inv, fill):
     tot = gray.size
     stot = np.dot(np.arange(256), hist)
     
-    sb = 0.0
-    wb = 0.0
-    mv = 0.0
-    th = 128.0
+    sb, wb, mv, th = 0.0, 0.0, 0.0, 128.0
     
     for i in range(256):
         wb += hist[i]
@@ -77,5 +74,40 @@ def get_mask(raw, tol, inv, fill):
     ml = (gray < th) if inv else (gray > th)
     b = max(3, min(h, w) // 20)
     
-    brd = np.concatenate([
-        arr[:b, :].reshape(-1, 3),
+    # Vše na jednom řádku, aby to při kopírování neztratilo závorku!
+    brd = np.concatenate([arr[:b, :].reshape(-1, 3), arr[-b:, :].reshape(-1, 3), arr[:, :b].reshape(-1, 3), arr[:, -b:].reshape(-1, 3)], axis=0)
+    
+    mc = np.linalg.norm(arr - np.median(brd, axis=0), axis=2) > tol
+    m = ml & mc
+    
+    if np.sum(m) < 0.02 * h * w: m = ml
+        
+    m_img = Image.fromarray((m*255).astype(np.uint8))
+    m = np.asarray(m_img.filter(ImageFilter.MedianFilter(5))) >= 128
+    
+    if fill: m = fill_holes(m)
+        
+    ys, xs = np.where(m)
+    if len(ys) > 10 and len(xs) > 10:
+        y0, y1, x0, x1 = max(0, ys.min()-2), min(h, ys.max()+3), max(0, xs.min()-2), min(w, xs.max()+3)
+        return img.crop((x0, y0, x1, y1)), m[y0:y1, x0:x1]
+        
+    return img, m
+
+def ext_vid(vid_bytes, num):
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".mp4") as tmp:
+        tmp.write(vid_bytes)
+        tp = tmp.name
+        
+    cap = cv2.VideoCapture(tp)
+    tot = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    
+    if tot < num: 
+        cap.release()
+        os.unlink(tp)
+        raise RuntimeError("Video je moc kratke.")
+        
+    seg = tot // num
+    frames = []
+    
+    for i in range
