@@ -12,9 +12,6 @@ import trimesh
 import plotly.graph_objects as go
 from streamlit_cropper import st_cropper
 
-# ==========================================
-# 1. NASTAVENÍ STRÁNKY A STYLY
-# ==========================================
 st.set_page_config(
     page_title="3D Scanner Pro | Studio",
     page_icon="🧊",
@@ -39,35 +36,6 @@ st.markdown("""
     .slot-label { font-size: 0.85rem; font-weight: 700; color: #cbd5e1; margin-bottom: 4px; }
 </style>
 """, unsafe_allow_html=True)
-
-
-# ==========================================
-# 2. POMOCNÉ FUNKCE PRO ZPRACOVÁNÍ OBRAZU
-# ==========================================
-def keep_largest_component(mask: np.ndarray) -> np.ndarray:
-    h, w = mask.shape
-    visited = np.zeros_like(mask, dtype=bool)
-    best_pixels = []
-    for r in range(h):
-        for c in range(w):
-            if mask[r, c] and not visited[r, c]:
-                stack = [(r, c)]
-                visited[r, c] = True
-                comp = []
-                while stack:
-                    cr, cc = stack.pop()
-                    comp.append((cr, cc))
-                    for nr, nc in ((cr - 1, cc), (cr + 1, cc), (cr, cc - 1), (cr, cc + 1)):
-                        if 0 <= nr < h and 0 <= nc < w and mask[nr, nc] and not visited[nr, nc]:
-                            visited[nr, nc] = True
-                            stack.append((nr, nc))
-                if len(comp) > len(best_pixels):
-                    best_pixels = comp
-    clean = np.zeros_like(mask, dtype=bool)
-    if best_pixels:
-        rr, cc = zip(*best_pixels)
-        clean[list(rr), list(cc)] = True
-    return clean
 
 def fill_mask_holes(mask: np.ndarray) -> np.ndarray:
     h, w = mask.shape
@@ -125,4 +93,17 @@ def get_clean_mask(raw_bytes: bytes, tol: int, inv: bool, fill: bool) -> tuple:
     if len(ys) > 10 and len(xs) > 10:
         y0, y1 = max(0, ys.min() - 2), min(h, ys.max() + 3)
         x0, x1 = max(0, xs.min() - 2), min(w, xs.max() + 3)
-        return img.crop((x0
+        return img.crop((x0, y0, x1, y1)), mask[y0:y1, x0:x1]
+    return img, mask
+
+def extract_video_frames(video_bytes: bytes, num_frames: int) -> list:
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".mp4") as tmp:
+        tmp.write(video_bytes)
+        tmp_path = tmp.name
+        
+    cap = cv2.VideoCapture(tmp_path)
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    if total_frames < num_frames:
+        cap.release()
+        os.unlink(tmp_path)
+        raise RuntimeError("Video je příliš krátké pro tento počet snímků
